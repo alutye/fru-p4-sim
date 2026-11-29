@@ -397,7 +397,7 @@ def role_color(sub):
 
 def render_snapshot(snap, players):
     """致命打の瞬間の立ち位置を SVG で描く（上が北）。
-    点 = 致命打時点の位置、細線 = 直前3秒の移動、破線 = 死因の攻撃の発生源→当たった人。"""
+    点 = 致命打時点の位置、細線 = 直前3秒の移動、◆黄 = 死因の攻撃の発生源。"""
     pos = snap["pos"]
     last = {aid: v[-1] for aid, v in pos.items()}
     shown = snap["players"] + [aid for aid, _, _ in snap["enemies"]]
@@ -416,33 +416,11 @@ def render_snapshot(snap, players):
          f"<line x1='{X(cx):.1f}' y1='0' x2='{X(cx):.1f}' y2='{W}' stroke='#22242e'/>",
          f"<line x1='0' y1='{Y(cy):.1f}' x2='{W}' y2='{Y(cy):.1f}' stroke='#22242e'/>",
          f"<text x='{X(cx) + 4:.1f}' y='14' fill='#6b6b78' font-size='12'>N</text>"]
-    # 死因の攻撃の発生源 → 当たった人を破線で結ぶ
-    targets = defaultdict(set)
-    for sid, tid in snap["hits"]:
-        if sid in last and tid in last:
-            targets[sid].add(tid)
-    for sid, tids in targets.items():
-        sx, sy = X(last[sid][1]), Y(last[sid][2])
-        for t in tids:
-            g.append(f"<line x1='{sx:.1f}' y1='{sy:.1f}' x2='{X(last[t][1]):.1f}' y2='{Y(last[t][2]):.1f}' "
-                     f"stroke='#f0c060' stroke-width='1' stroke-dasharray='4 3' opacity='.4'/>")
-    placed = []
-
-    def label_y(x, y):
-        # 近くのラベルと重ならないよう下にずらす
-        while any(abs(px - x) < 60 and abs(py - y) < 13 for px, py in placed):
-            y += 13
-        placed.append((x, y))
-        return y
-
     for aid, name, is_src in snap["enemies"]:
         _, x, y = last[aid]
         col = "#f0c060" if is_src else "#6b6b78"
         g.append(f"<rect x='{X(x) - 5:.1f}' y='{Y(y) - 5:.1f}' width='10' height='10' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='{col}'><title>{esc(name)}</title></rect>")
-        if is_src:
-            g.append(f"<text x='{X(x) + 8:.1f}' y='{label_y(X(x) + 8, Y(y) + 4):.1f}' fill='{col}' "
-                     f"font-size='11'>{esc(name)}</text>")
     for pid in snap["players"]:
         trail = pos[pid]
         if len(trail) > 1:
@@ -463,7 +441,7 @@ def render_snapshot(snap, players):
                  f"font-size='12' font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
     legend = ("<div class='sub'>● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ "
-              f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆黄={esc(snap['ability'])}の発生源、破線=当たった人 ／ "
+              f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆黄={esc(snap['ability'])}の発生源 ／ "
               "上が北。点にカーソルを合わせると名前と座標</div>")
     return (f"<div class='snap'><div><b>{esc(snap['time'])} {esc(snap['ability'])}</b> の瞬間の立ち位置</div>"
             + "".join(g) + legend + "</div>")
