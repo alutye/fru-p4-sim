@@ -17,10 +17,17 @@ const WIPE_TAIL_MS = 5000;     // 全滅プルの終了5秒以内の死亡は「
 const MASS_DEATH_MS = 2000;    // 同じ攻撃でこの時間内に
 const MASS_DEATH_MIN = 2;      // この人数以上死んだら「巻き込み死」
 const POS_TRAIL_MS = 3000;     // 立ち位置図の軌跡の長さ
-const MAP_NPC_NAMES = new Set(["氷面鏡", "Frozen Mirror"]);
+const MAP_NPC_NAMES = new Set(["氷面鏡", "Frozen Mirror", "楽しみの砂時計", "Sorrow's Hourglass"]);
 const HELPER_GAME_ID = 2000000;  // これ以上の gameID は見えない補助オブジェクト
 const BAIT_ANGLE_TOL = 15;     // 度
 const BAIT_MAX_DIST = 8;       // ヤルム
+// 誘導ビーム：発生源から「一番近い人」に向けて直線のビームが出て、延長線上の人にも当たる。
+// 死者が発生源→（一番近い生存者）の延長線上（中心線からこの距離以内）にいれば、その一番近い人を
+// 「誘導者の可能性」とし、死者は巻き込み扱いにする。技は言語に依存しないよう gameID で指定する。
+const BEAM_ABILITY_IDS = new Set([
+  40235, 40292,  // 絶エデン P3 時間圧縮・絶「シンメルトン」（発生源：楽しみの砂時計）
+]);
+const BEAM_HALF_WIDTH = 3;     // ヤルム
 
 const JOBS = {
   Paladin: "ナイト", Warrior: "戦士", DarkKnight: "暗黒", Gunbreaker: "ガンブレ",
@@ -240,11 +247,13 @@ async function analyze(code, fightSel) {
       if (!kid && lastHits.length) kid = lastHits[lastHits.length - 1].abilityGameID;
       const killer = kid ? (abil.get(kid) || "不明") : "不明（デバフ/即死など）";
       const kh = prior.filter((h) => h.abilityGameID === kid);
+      const k0 = kh[kh.length - 1];
       return {
         n: n + 1, pid: d.targetID, name: pname(d.targetID), ts,
-        killTs: kh.length ? kh[kh.length - 1].timestamp : ts, killId: kid,
+        killTs: k0 ? k0.timestamp : ts, killId: kid,
+        killSrc: k0 && k0.sourceID != null ? `${k0.sourceID}:${k0.sourceInstance || 1}` : null,
         time: mmss(ts - f.startTime), phase: phaseAt(f, ts), ability: killer,
-        wipeTail: !f.kill && f.endTime - ts <= WIPE_TAIL_MS, mass: 0,
+        wipeTail: !f.kill && f.endTime - ts <= WIPE_TAIL_MS, mass: 0, baitedBy: null,
         hits: lastHits.map((h) => ({
           ability: abil.get(h.abilityGameID) || "?", amount: (h.amount || 0) + (h.absorbed || 0),
           overkill: h.overkill || 0, time: mmss(h.timestamp - f.startTime),
@@ -285,17 +294,19 @@ function markMassDeaths(rows) {
   }
 }
 
+// 立ち位置図を作る場面：巻き込み死（同時多数死）、誘導ビームでの死亡、巻き込みでない最初の死亡。
+// 誘導ビームの誘導者が見つかった死亡には baitedBy（誘導者の pid）を付ける。
 async function buildSnapshots(code, fight, rows, players, npcs) {
   const real = rows.filter((d) => !d.wipeTail);
   const moments = [];
   for (const d of real) {
     if (moments.some((m) => m.kid === d.killId && Math.abs(d.killTs - m.t) <= MASS_DEATH_MS)) continue;
-    if (d.mass) {
-      const g = real.filter((x) => x.killId === d.killId && Math.abs(x.killTs - d.killTs) <= MASS_DEATH_MS);
-      moments.push({ t: Math.max(...g.map((x) => x.killTs)), kid: d.killId, name: d.ability, dead: new Set(g.map((x) => String(x.pid))) });
-    } else if (!moments.length) {
-      moments.push({ t: d.killTs, kid: d.killId, name: d.ability, dead: new Set([String(d.pid)]) });
-    }
+    let g;
+    if (d.mass) g = real.filter((x) => x.killId === d.killId && Math.abs(x.killTs - d.killTs) <= MASS_DEATH_MS);
+    else if (!moments.length || BEAM_ABILITY_IDS.has(d.killId)) g = [d];
+    else continue;
+    moments.push({ t: Math.max(...g.map((x) => x.killTs)), kid: d.killId, name: d.ability, rows: g,
+      dead: new Set(g.map((x) => String(x.pid))) });
   }
   const snaps = [];
   for (const m of moments) {
@@ -310,12 +321,19 @@ async function buildSnapshots(code, fight, rows, players, npcs) {
     const enemies = [...pos.keys()].filter((k) => visibleNpc(k) &&
       (k === boss || MAP_NPC_NAMES.has(npcs.get(Number(k.split(":")[0])).name)))
       .map((k) => ({ key: k, name: k === boss ? "ボス" : npcs.get(Number(k.split(":")[0])).name, boss: k === boss }));
-    const mirrors = enemies.filter((e) => !e.boss).map((e) => e.key);
+    let baiter = null;
+    if (BEAM_ABILITY_IDS.has(m.kid)) {
+      const gone = new Set(rows.filter((x) => x.ts < m.t).map((x) => String(x.pid)));  // この時点で既に死んでいた人
+      baiter = findBeamBaiter(pos, new Map(m.rows.map((x) => [String(x.pid), x.killSrc])),
+        [...players.keys()].map(String).filter((k) => !gone.has(k)));
+      if (baiter) for (const x of m.rows) x.baitedBy = Number(baiter.pid);
+    } else if (m.dead.size >= MASS_DEATH_MIN) {
+      baiter = findBaiter(pos, enemies.filter((e) => !e.boss).map((e) => e.key), m.dead, players);
+    }
     snaps.push({
       time: mmss(m.t - fight.startTime), ability: m.name, dead: m.dead, pos,
       players: [...players.keys()].map(String).filter((k) => pos.has(k)),
-      enemies,
-      baiter: m.dead.size >= MASS_DEATH_MIN ? findBaiter(pos, mirrors, m.dead, players) : null,
+      enemies, baiter,
     });
   }
   return snaps;
@@ -341,8 +359,38 @@ function findBaiter(pos, mirrors, dead, players) {
       if (dd > BAIT_MAX_DIST || victims.some((v) => dist(mp, v) < dd)) continue;
       const b = bearing(mp, pp);
       const dev = Math.max(...victims.map((v) => angleDiff(b, bearing(mp, v))));
-      if (dev <= BAIT_ANGLE_TOL && (!best || dev < best.dev)) best = { pid: k, mirror: m, dev };
+      if (dev <= BAIT_ANGLE_TOL && (!best || dev < best.dev)) best = { pid: k, src: m, dev, kind: "fan" };
     }
+  }
+  return best;
+}
+
+// 誘導ビーム：発生源に一番近い生存者に向けてビームが出る。死者がその延長線上にいれば一番近い人を誘導者とみなす。
+// 一番近い人も死んでいる場合（本来の誘導者が不在など）は null。
+// victims: Map(死者pid → 致命打の発生源キー)、alive: 致命打の時点で生きていた pid
+function findBeamBaiter(pos, victims, alive) {
+  const last = (k) => pos.get(k)[pos.get(k).length - 1].slice(1);
+  const bySrc = new Map();
+  for (const [pid, src] of victims) {
+    if (!src || !pos.has(src) || !pos.has(pid)) continue;
+    if (!bySrc.has(src)) bySrc.set(src, []);
+    bySrc.get(src).push(last(pid));
+  }
+  let best = null;
+  for (const [src, vs] of bySrc) {
+    const sp = last(src);
+    const cands = alive.filter((k) => pos.has(k));
+    if (!cands.length) continue;
+    const near = cands.reduce((a, b) => (dist(sp, last(b)) < dist(sp, last(a)) ? b : a));
+    if (victims.has(near)) continue;
+    const bp = last(near), n = dist(sp, bp);
+    if (n < 0.1) continue;
+    const ux = (bp[0] - sp[0]) / n, uy = (bp[1] - sp[1]) / n;
+    const off = Math.max(...vs.map(([vx, vy]) => {
+      const along = (vx - sp[0]) * ux + (vy - sp[1]) * uy;
+      return along >= n ? Math.abs((vx - sp[0]) * uy - (vy - sp[1]) * ux) : Infinity;
+    }));
+    if (off <= BEAM_HALF_WIDTH && (!best || off < best.off)) best = { pid: near, src, off, kind: "beam" };
   }
   return best;
 }
@@ -354,10 +402,11 @@ function summarize(players, pulls) {
   const mech = (k, name) => { if (!byMech.has(k)) byMech.set(k, new Map()); const c = byMech.get(k); c.set(name, (c.get(name) || 0) + 1); };
   for (const p of pulls) {
     const real = p.deaths.filter((d) => !d.wipeTail);
-    if (real.length && !real[0].mass) inc(real[0].pid, "first");
+    if (real.length && !real[0].mass && !real[0].baitedBy) inc(real[0].pid, "first");
     for (const d of p.deaths) {
       if (d.wipeTail) inc(d.pid, "tail");
       else if (d.mass) { inc(d.pid, "mass"); mech(`${d.phase}｜${d.ability}（同時死・巻き込み）`, d.name); }
+      else if (d.baitedBy) { inc(d.pid, "mass"); mech(`${d.phase}｜${d.ability}（誘導ビームの巻き込み）`, d.name); }
       else { inc(d.pid, "death"); mech(`${d.phase}｜${d.ability}`, d.name); }
     }
     for (const s of p.snaps) if (s.baiter) inc(s.baiter.pid, "bait");
@@ -392,7 +441,7 @@ function renderSnapshot(snap, players) {
   }
   const bt = snap.baiter;
   if (bt) {
-    const [mx, my] = last(bt.mirror).slice(1), [bx, by] = last(bt.pid).slice(1);
+    const [mx, my] = last(bt.src).slice(1), [bx, by] = last(bt.pid).slice(1);
     const far = Math.max(...[...snap.dead].filter((d) => pos.has(d)).map((d) => dist([mx, my], last(d).slice(1))));
     const n = dist([mx, my], [bx, by]) || 1;
     g.push(`<line x1="${X(mx)}" y1="${Y(my)}" x2="${X(mx + (bx - mx) / n * far)}" y2="${Y(my + (by - my) / n * far)}" ` +
@@ -414,13 +463,16 @@ function renderSnapshot(snap, players) {
   let btTxt = "";
   if (bt) {
     const a = players.get(Number(bt.pid));
+    const why = bt.kind === "fan" ? `鏡→本人の延長線から死者が最大${Math.round(bt.dev)}°以内`
+      : `ビームの発生源に一番近く、その延長線上（最大${bt.off.toFixed(1)}ヤルムのずれ）に死者`;
     btTxt = ` ／ 誘導者の可能性：<b class="bad">${esc(a.name)}（${esc(job(a.subType))}）</b>` +
-      `<span class="muted">（鏡→本人の延長線から死者が最大${Math.round(bt.dev)}°以内）</span>`;
+      `<span class="muted">（${why}）</span>`;
   }
   return `<div class="snap"><div><b>${esc(snap.time)} ${esc(snap.ability)}</b> の瞬間の立ち位置${btTxt}</div>${g.join("")}` +
     `<p class="sub">● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ ` +
-    `細線=直前${POS_TRAIL_MS / 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡 ／ ` +
-    (bt ? "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ " : "") +
+    `細線=直前${POS_TRAIL_MS / 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ ` +
+    (bt ? (bt.kind === "fan" ? "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ "
+      : "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ ") : "") +
     "上が北。点に触れると名前と座標</p></div>";
 }
 
@@ -440,7 +492,8 @@ function render({ rep, players, pulls }, code) {
 
   const h = [`<h2 class="title">${esc(rep.title)}</h2>`,
     `<p class="sub">${pulls.length} プル（クリア ${kills}）・<a href="${SITE}/reports/${code}" target="_blank" rel="noopener">FF Logsで開く</a>・` +
-    `全滅確定後${WIPE_TAIL_MS / 1000}秒以内の死亡は「全滅時」、同じ攻撃で${MASS_DEATH_MS / 1000}秒以内に${MASS_DEATH_MIN}人以上死んだものは「巻き込み死」として別集計</p>`];
+    `全滅確定後${WIPE_TAIL_MS / 1000}秒以内の死亡は「全滅時」、同じ攻撃で${MASS_DEATH_MS / 1000}秒以内に${MASS_DEATH_MIN}人以上死んだものは「巻き込み死」として別集計。` +
+    `誘導ビームの延長線上で死んだ人も巻き込み死に数え、ビームを誘導した人を「誘導者の可能性」に出す</p>`];
 
   h.push(`<h3>人別まとめ</h3><div class="scroll"><table><thead><tr><th>プレイヤー</th><th>ジョブ</th><th>最初に死んだ回数</th><th>死亡</th>` +
     `<th>被ダメ上昇</th><th>与ダメ低下</th><th>誘導者の可能性</th><th class="muted">巻き込み死</th><th class="muted">全滅時の死亡</th></tr></thead><tbody>`);
@@ -472,6 +525,10 @@ function render({ rep, players, pulls }, code) {
       first = ` ／ 最初の死亡：<b>${real[0].mass}人同時</b>（${esc(real[0].phase)} ${esc(real[0].ability)}）` +
         (bt ? ` ／ 誘導者の可能性：<b class="bad">${esc(players.get(Number(bt.pid)).name)}</b>（${esc(job(players.get(Number(bt.pid)).subType))}）`
           : `<span class="tag">巻き込み：誘導・立ち位置ミスの可能性</span>`);
+    } else if (real.length && real[0].baitedBy) {
+      const b = players.get(real[0].baitedBy);
+      first = ` ／ 最初の死亡：<b>${esc(real[0].name)}</b>（${esc(real[0].phase)} ${esc(real[0].ability)}）` +
+        `<span class="tag">誘導ビームの巻き込み</span> ／ 誘導者の可能性：<b class="bad">${esc(b.name)}</b>（${esc(job(b.subType))}）`;
     } else if (real.length) {
       first = ` ／ 最初の死亡：<b>${esc(real[0].name)}</b>（${esc(real[0].phase)} ${esc(real[0].ability)}）`;
     }
@@ -483,7 +540,8 @@ function render({ rep, players, pulls }, code) {
       for (const d of p.deaths) {
         const hits = d.hits.map((x) => `${esc(x.time)} ${esc(x.ability)} ${fmt(x.amount)}` +
           (x.overkill ? ` <span class="bad">(超過${fmt(x.overkill)})</span>` : "")).join("<br>") || `<span class="muted">なし</span>`;
-        const tag = d.wipeTail ? `<span class="tag">全滅時</span>` : d.mass ? `<span class="tag">巻き込み（${d.mass}人同時）</span>` : "";
+        const tag = d.wipeTail ? `<span class="tag">全滅時</span>` : d.mass ? `<span class="tag">巻き込み（${d.mass}人同時）</span>`
+          : d.baitedBy ? `<span class="tag">誘導ビームの巻き込み（誘導：${esc(players.get(d.baitedBy).name)}）</span>` : "";
         h.push(`<tr class="${d.wipeTail ? "muted" : ""}"><td class="n">${d.n}</td><td>${d.time}</td><td>${esc(d.phase)}</td>` +
           `<td>${esc(d.name)}${tag}</td><td>${esc(d.ability)}</td><td>${hits}</td></tr>`);
       }

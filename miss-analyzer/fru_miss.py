@@ -51,7 +51,7 @@ MASS_DEATH_MIN = 2
 # 立ち位置図：致命打の何ミリ秒前からの移動を軌跡として描くか
 POS_TRAIL_MS = 3000
 # 立ち位置図に描く敵：ボス（プレイヤーの攻撃を一番受けている敵）と、名前がこれに当たるもの
-MAP_NPC_NAMES = {"氷面鏡", "Frozen Mirror"}
+MAP_NPC_NAMES = {"氷面鏡", "Frozen Mirror", "楽しみの砂時計", "Sorrow's Hourglass"}
 # gameID がこれ以上の NPC はギミック用の見えない補助オブジェクト
 HELPER_GAME_ID = 2000000
 # 誘導者の推定：鏡の扇は「鏡→対象者」を結んだ方向に出る。巻き込み死の死者が全員、
@@ -59,6 +59,15 @@ HELPER_GAME_ID = 2000000
 # にいれば、その人を「誘導者の可能性」とする
 BAIT_ANGLE_TOL = 15   # 度
 BAIT_MAX_DIST = 8     # ヤルム
+# 誘導ビーム：発生源から「一番近い人」に向けて直線のビームが出て、延長線上の人にも当たる。
+# 一番近い人（誘導者）の立ち位置が悪いと、後ろにいた人が巻き込まれる。
+# 死者がビームに当たり、発生源→（一番近い生存者）の延長線上（中心線からこの距離以内）に
+# いれば、その一番近い人を「誘導者の可能性」とし、死者は巻き込み扱いにする。
+# 対象の技は言語に依存しないよう gameID で指定する。
+BEAM_ABILITY_IDS = {
+    40235, 40292,  # 絶エデン P3 時間圧縮・絶「シンメルトン」（発生源：楽しみの砂時計）
+}
+BEAM_HALF_WIDTH = 3   # ヤルム
 
 JOBS = {
     "Paladin": "ナイト", "Warrior": "戦士", "DarkKnight": "暗黒", "Gunbreaker": "ガンブレ",
@@ -270,9 +279,11 @@ def analyze(api, code, fight_sel, cfg):
             killer = abil.get(kid, "不明") if kid else "不明（デバフ/即死など）"
             kill_hits = [h for h in prior if h.get("abilityGameID") == kid]
             kill_ts = kill_hits[-1]["timestamp"] if kill_hits else ts
+            kh = kill_hits[-1] if kill_hits else {}
+            kill_src = (kh.get("sourceID"), kh.get("sourceInstance") or 1) if kh.get("sourceID") is not None else None
             death_rows.append({
                 "n": n, "pid": d["targetID"], "name": pname(d["targetID"]), "ts": ts,
-                "kill_ts": kill_ts, "kill_id": kid,
+                "kill_ts": kill_ts, "kill_id": kid, "kill_src": kill_src,
                 "time": mmss(ts - f["startTime"]), "phase": phase_at(f, ts),
                 "ability": killer,
                 "wipe_tail": (not f["kill"]) and f["endTime"] - ts <= WIPE_TAIL_MS,
@@ -280,7 +291,7 @@ def analyze(api, code, fight_sel, cfg):
                           "amount": h.get("amount", 0) + h.get("absorbed", 0),
                           "overkill": h.get("overkill", 0),
                           "time": mmss(h["timestamp"] - f["startTime"])} for h in last_hits],
-                "mass": 0,
+                "mass": 0, "baited_by": None,
             })
         mark_mass_deaths(death_rows)
         snaps = build_snapshots(api, code, f, death_rows, players, npcs)
@@ -324,21 +335,24 @@ def mark_mass_deaths(rows):
 
 
 def build_snapshots(api, code, fight, rows, players, npcs):
-    """立ち位置図を作る場面：巻き込み死（同時多数死）と、巻き込みでない最初の死亡。"""
+    """立ち位置図を作る場面：巻き込み死（同時多数死）、誘導ビームでの死亡、巻き込みでない最初の死亡。
+    誘導ビームの誘導者が見つかった死亡には "baited_by"（誘導者の pid）を付ける。"""
     real = [d for d in rows if not d["wipe_tail"]]
-    moments = []  # (致命打の時刻, 死因ID, 死因名, 死者pid集合)
+    moments = []  # (致命打の時刻, 死因ID, 死因名, 死亡行のリスト)
     for d in real:
         if any(d["kill_id"] == m[1] and abs(d["kill_ts"] - m[0]) <= MASS_DEATH_MS for m in moments):
             continue
         if d["mass"]:
             grp = [x for x in real if x["kill_id"] == d["kill_id"]
                    and abs(x["kill_ts"] - d["kill_ts"]) <= MASS_DEATH_MS]
-            moments.append((max(x["kill_ts"] for x in grp), d["kill_id"], d["ability"],
-                            {x["pid"] for x in grp}))
-        elif not moments:
-            moments.append((d["kill_ts"], d["kill_id"], d["ability"], {d["pid"]}))
+        elif not moments or d["kill_id"] in BEAM_ABILITY_IDS:
+            grp = [d]
+        else:
+            continue
+        moments.append((max(x["kill_ts"] for x in grp), d["kill_id"], d["ability"], grp))
     snaps = []
-    for t, kid, kname, dead in moments:
+    for t, kid, kname, grp in moments:
+        dead = {x["pid"] for x in grp}
         pos, attacked = fetch_positions(api, code, fight, t, players)
         def visible_npc(k):
             return k not in players and k[0] in npcs and npcs[k[0]].get("gameID", 0) < HELPER_GAME_ID
@@ -346,13 +360,24 @@ def build_snapshots(api, code, fight, rows, players, npcs):
         boss = next((k for k, _ in attacked.most_common() if k in pos and visible_npc(k)), None)
         enemies = [(k, "ボス" if k == boss else npcs[k[0]]["name"], k == boss) for k in pos
                    if visible_npc(k) and (k == boss or npcs[k[0]]["name"] in MAP_NPC_NAMES)]
-        mirrors = [k for k, _, is_boss in enemies if not is_boss]
+        if kid in BEAM_ABILITY_IDS:
+            gone = {x["pid"] for x in rows if x["ts"] < t}  # この時点で既に死んでいた人
+            baiter = find_beam_baiter(pos, {x["pid"]: x["kill_src"] for x in grp},
+                                      [pid for pid in players if pid not in gone])
+            if baiter:
+                for x in grp:
+                    x["baited_by"] = baiter["pid"]
+        elif len(dead) >= MASS_DEATH_MIN:
+            mirrors = [k for k, _, is_boss in enemies if not is_boss]
+            baiter = find_baiter(pos, mirrors, dead, players)
+        else:
+            baiter = None
         snaps.append({
             "time": mmss(t - fight["startTime"]), "ability": kname, "dead": dead,
             "pos": dict(pos),
             "players": [pid for pid in players if pid in pos],
             "enemies": enemies,
-            "baiter": find_baiter(pos, mirrors, dead, players) if len(dead) >= MASS_DEATH_MIN else None,
+            "baiter": baiter,
         })
     return snaps
 
@@ -368,7 +393,7 @@ def angle_diff(a, b):
 
 def find_baiter(pos, mirrors, dead, players):
     """鏡→誘導者の延長線上に死者が並んでいる組み合わせを探す。
-    戻り値: {"pid", "mirror", "dev"(最大のずれ角)} または None"""
+    戻り値: {"pid", "src"(鏡のキー), "dev"(最大のずれ角), "kind"} または None"""
     last = {k: v[-1][1:] for k, v in pos.items()}
     victims = [last[d] for d in dead if d in last]
     if not victims:
@@ -386,7 +411,40 @@ def find_baiter(pos, mirrors, dead, players):
                 continue  # 死者が誘導者より鏡に近い＝延長線上ではない
             dev = max(angle_diff(b, bearing(last[m], v)) for v in victims)
             if dev <= BAIT_ANGLE_TOL and (best is None or dev < best["dev"]):
-                best = {"pid": pid, "mirror": m, "dev": dev}
+                best = {"pid": pid, "src": m, "dev": dev, "kind": "fan"}
+    return best
+
+
+def find_beam_baiter(pos, victims, alive):
+    """誘導ビーム：発生源に一番近い生存者に向けてビームが出る。死者がその延長線上にいれば
+    一番近い人を誘導者とみなす。一番近い人も死んでいる場合（本来の誘導者が不在など）は None。
+    victims: {死者pid: 致命打の発生源キー}、alive: 致命打の時点で生きていた pid。
+    戻り値: {"pid", "src", "off"(中心線からの最大ずれ、ヤルム), "kind"} または None"""
+    last = {k: v[-1][1:] for k, v in pos.items()}
+    by_src = defaultdict(list)
+    for pid, src in victims.items():
+        if src in last and pid in last:
+            by_src[src].append(last[pid])
+    best = None
+    for src, vs in by_src.items():
+        cands = [pid for pid in alive if pid in last]
+        if not cands:
+            continue
+        near = min(cands, key=lambda pid: math.dist(last[src], last[pid]))
+        if near in victims:
+            continue
+        (sx, sy), (bx, by) = last[src], last[near]
+        n = math.dist((sx, sy), (bx, by))
+        if n < 0.1:
+            continue
+        ux, uy = (bx - sx) / n, (by - sy) / n
+        offs = []
+        for vx, vy in vs:
+            along = (vx - sx) * ux + (vy - sy) * uy
+            offs.append(abs((vx - sx) * uy - (vy - sy) * ux) if along >= n else math.inf)
+        off = max(offs)
+        if off <= BEAM_HALF_WIDTH and (best is None or off < best["off"]):
+            best = {"pid": near, "src": src, "off": off, "kind": "beam"}
     return best
 
 
@@ -396,7 +454,7 @@ def summarize(players, pulls):
     for p in pulls:
         real = [d for d in p["deaths"] if not d["wipe_tail"]]
         # 最初の死亡が巻き込み（同時多数死）なら、その人のミスとは数えない
-        if real and not real[0]["mass"]:
+        if real and not real[0]["mass"] and not real[0]["baited_by"]:
             stat[real[0]["pid"]]["first"] += 1
         for d in p["deaths"]:
             if d["wipe_tail"]:
@@ -404,6 +462,9 @@ def summarize(players, pulls):
             elif d["mass"]:
                 stat[d["pid"]]["mass"] += 1
                 by_mech[f"{d['phase']}｜{d['ability']}（同時死・巻き込み）"][d["name"]] += 1
+            elif d["baited_by"]:
+                stat[d["pid"]]["mass"] += 1
+                by_mech[f"{d['phase']}｜{d['ability']}（誘導ビームの巻き込み）"][d["name"]] += 1
             else:
                 stat[d["pid"]]["death"] += 1
                 by_mech[f"{d['phase']}｜{d['ability']}"][d["name"]] += 1
@@ -476,8 +537,8 @@ def render_snapshot(snap, players):
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='{col}'><title>{esc(name)}</title></rect>")
     bt = snap.get("baiter")
     if bt:
-        # 鏡 → 誘導者 → その延長（一番遠い死者まで）を1本の線で描く
-        mx, my = last[bt["mirror"]][1:]
+        # 発生源（鏡・砂時計など）→ 誘導者 → その延長（一番遠い死者まで）を1本の線で描く
+        mx, my = last[bt["src"]][1:]
         bx, by = last[bt["pid"]][1:]
         far = max(math.dist((mx, my), last[d][1:]) for d in snap["dead"] if d in last)
         n = math.dist((mx, my), (bx, by)) or 1
@@ -504,14 +565,17 @@ def render_snapshot(snap, players):
                  f"font-size='12' font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
     legend = ("<div class='sub'>● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ "
-              f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡 ／ "
-              + ("黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ " if snap.get("baiter") else "")
+              f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ "
+              + ({"fan": "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ ",
+                  "beam": "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ "}[bt["kind"]] if bt else "")
               + "上が北。点にカーソルを合わせると名前と座標</div>")
     bt_txt = ""
     if bt:
         a = players[bt["pid"]]
+        why = (f"鏡→本人の延長線から死者が最大{bt['dev']:.0f}°以内" if bt["kind"] == "fan" else
+               f"ビームの発生源に一番近く、その延長線上（最大{bt['off']:.1f}ヤルムのずれ）に死者")
         bt_txt = (f" ／ 誘導者の可能性：<b class='bad'>{esc(a['name'])}（{esc(JOBS.get(a['subType'], ''))}）</b>"
-                  f"<span class='dim'>（鏡→本人の延長線から死者が最大{bt['dev']:.0f}°以内）</span>")
+                  f"<span class='dim'>（{why}）</span>")
     return (f"<div class='snap'><div><b>{esc(snap['time'])} {esc(snap['ability'])}</b> の瞬間の立ち位置{bt_txt}</div>"
             + "".join(g) + legend + "</div>")
 
@@ -533,7 +597,8 @@ def render(rep, code, players, pulls):
              f"<a href='{SITE}/reports/{code}' target='_blank'>FF Logsで開く</a>・"
              f"全滅確定後{WIPE_TAIL_MS // 1000}秒以内の死亡は「全滅時」、"
              f"同じ攻撃で{MASS_DEATH_MS // 1000}秒以内に{MASS_DEATH_MIN}人以上死んだものは"
-             f"「巻き込み死」（誘導ミス等、原因が別の人の可能性）として別集計</div>")
+             f"「巻き込み死」（誘導ミス等、原因が別の人の可能性）として別集計。"
+             f"誘導ビームの延長線上で死んだ人も巻き込み死に数え、ビームを誘導した人を「誘導者の可能性」に出す</div>")
 
     # 人別
     h.append("<h2>人別まとめ</h2><table><tr><th>プレイヤー</th><th>ジョブ</th><th>最初に死んだ回数</th>"
@@ -573,6 +638,11 @@ def render(rep, code, players, pulls):
                      + (f" ／ 誘導者の可能性：<b class='bad'>{esc(players[bt['pid']]['name'])}</b>"
                         f"（{esc(JOBS.get(players[bt['pid']]['subType'], ''))}）" if bt else
                         "<span class='tag'>巻き込み：誘導・立ち位置ミスの可能性</span>"))
+        elif real and real[0]["baited_by"]:
+            b = players[real[0]["baited_by"]]
+            first = (f" ／ 最初の死亡：<b>{esc(real[0]['name'])}</b>（{esc(real[0]['phase'])} {esc(real[0]['ability'])}）"
+                     "<span class='tag'>誘導ビームの巻き込み</span>"
+                     f" ／ 誘導者の可能性：<b class='bad'>{esc(b['name'])}</b>（{esc(JOBS.get(b['subType'], ''))}）")
         elif real:
             first = f" ／ 最初の死亡：<b>{esc(real[0]['name'])}</b>（{esc(real[0]['phase'])} {esc(real[0]['ability'])}）"
         else:
@@ -589,7 +659,9 @@ def render(rep, code, players, pulls):
                                    for x in d["hits"]) or "<span class='dim'>なし</span>"
                 cls = "dim" if d["wipe_tail"] else ""
                 tag = "<span class='tag'>全滅時</span>" if d["wipe_tail"] else \
-                    (f"<span class='tag'>巻き込み（{d['mass']}人同時）</span>" if d["mass"] else "")
+                    (f"<span class='tag'>巻き込み（{d['mass']}人同時）</span>" if d["mass"] else
+                     f"<span class='tag'>誘導ビームの巻き込み（誘導：{esc(players[d['baited_by']]['name'])}）</span>"
+                     if d["baited_by"] else "")
                 h.append(f"<tr class='{cls}'><td class='n'>{d['n']}</td><td>{d['time']}</td><td>{esc(d['phase'])}</td>"
                          f"<td>{esc(d['name'])}{tag}</td><td>{esc(d['ability'])}</td><td>{hits}</td></tr>")
             h.append("</table>")
