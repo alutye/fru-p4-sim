@@ -82,6 +82,7 @@ async function login(pendingUrl) {
   const q = new URLSearchParams({
     client_id: cid, code_challenge: challenge, code_challenge_method: "S256",
     state, redirect_uri: redirectUri(), response_type: "code",
+    scope: LOGIN_SCOPE,
   });
   location.href = `${AUTH_URL}?${q}`;
 }
@@ -102,11 +103,86 @@ async function finishLogin(params) {
   });
   if (!r.ok) throw new Error(`トークン取得に失敗しました（${r.status}）`);
   const j = await r.json();
-  store.set(TOKEN_KEY, { access_token: j.access_token, expires_at: Date.now() + j.expires_in * 1000, api: "user" });
+  store.set(TOKEN_KEY, { access_token: j.access_token, expires_at: Date.now() + j.expires_in * 1000, api: "user", scope: LOGIN_SCOPE });
   return pk.pendingUrl;
 }
 
-function logout() { store.del(TOKEN_KEY); renderAuth(); }
+function logout() { store.del(TOKEN_KEY); renderAuth(); const p = $("#picker"); if (p) p.hidden = true; }
+
+// ---------------------------------------------------------------- 自分のログから選ぶ
+// ログインに使うスコープ。view-user-profile があるとログイン中のユーザー（currentUser）が分かり、
+// その人がアップロードしたログを一覧できる
+const LOGIN_SCOPE = "view-user-profile";
+const REPORTS_PER_PAGE = 20;
+const picker = { userId: null, page: 0, hasMore: false, reports: [] };
+
+const USER_Q = `{ userData { currentUser { id name } } }`;
+const REPORTS_Q = `
+query($u:Int!,$p:Int!,$n:Int!){ reportData{ reports(userID:$u,page:$p,limit:$n){
+  data{ code title startTime zone{ name } } has_more_pages }}}`;
+const FIGHTS_Q = `
+query($code:String!){ reportData{ report(code:$code){
+  fights(killType:Encounters){ id name kill fightPercentage startTime endTime } }}}`;
+
+const fmtDate = (ms) => {
+  const d = new Date(ms);
+  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+};
+
+async function loadPicker() {
+  const box = $("#picker");
+  const t = validToken();
+  box.hidden = true;
+  if (!t || t.api !== "user") return;  // 自分のログはログインしたときだけ
+  if (t.scope !== LOGIN_SCOPE) {
+    $("#auth").insertAdjacentHTML("beforeend",
+      ` ／ 自分のログから選ぶには <button type="button" class="link" id="relogin">ログインし直す</button>`);
+    $("#relogin").onclick = () => { logout(); login(null); };
+    return;
+  }
+  try {
+    const u = (await gql(USER_Q, {})).userData.currentUser;
+    picker.userId = u.id; picker.page = 0; picker.reports = [];
+    await loadMoreReports();
+    box.hidden = false;
+  } catch (e) {
+    status(`自分のログの一覧を取れませんでした：${e.message}`, true);
+  }
+}
+
+async function loadMoreReports() {
+  picker.page += 1;
+  const r = (await gql(REPORTS_Q, { u: picker.userId, p: picker.page, n: REPORTS_PER_PAGE })).reportData.reports;
+  picker.reports.push(...r.data);
+  picker.hasMore = r.has_more_pages;
+  const sel = $("#reports");
+  sel.innerHTML = `<option value="">自分がアップロードしたログから選ぶ（${picker.reports.length}件）</option>` +
+    picker.reports.map((x) => `<option value="${esc(x.code)}">${esc(fmtDate(x.startTime))}　${esc(x.title)}` +
+      `${x.zone ? `（${esc(x.zone.name)}）` : ""}</option>`).join("");
+  $("#more").hidden = !picker.hasMore;
+}
+
+async function pickReport(code) {
+  const fs = $("#fights");
+  fs.hidden = true;
+  if (!code) return;
+  $("#url").value = `${SITE}/reports/${code}`;
+  try {
+    const fights = (await gql(FIGHTS_Q, { code })).reportData.report.fights;
+    fs.innerHTML = `<option value="">全プル（${fights.length}）</option>` + fights.map((f) => {
+      const res = f.kill ? "クリア" : `全滅${f.fightPercentage != null ? ` 残り${f.fightPercentage.toFixed(1)}%` : ""}`;
+      return `<option value="${f.id}">#${f.id} ${esc(f.name)}　${res}（${mmss(f.endTime - f.startTime)}）</option>`;
+    }).join("");
+    fs.hidden = !fights.length;
+  } catch (e) {
+    status(`プルの一覧を取れませんでした：${e.message}`, true);
+  }
+}
+
+function pickFight(id) {
+  const code = $("#reports").value;
+  if (code) $("#url").value = `${SITE}/reports/${code}` + (id ? `?fight=${id}` : "");
+}
 
 function renderAuth() {
   const t = validToken();
@@ -731,6 +807,12 @@ async function init() {
   }
   renderAuth();
   $("#form").addEventListener("submit", (ev) => { ev.preventDefault(); run($("#url").value); });
+  $("#reports").addEventListener("change", (ev) => pickReport(ev.target.value));
+  $("#fights").addEventListener("change", (ev) => pickFight(ev.target.value));
+  $("#more").addEventListener("click", async () => {
+    try { await loadMoreReports(); } catch (e) { status(e.message, true); }
+  });
+  loadPicker();
   if (url) { $("#url").value = url; if (validToken()) run(url); }
 }
 init();

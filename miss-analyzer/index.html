@@ -36,6 +36,10 @@ input[type=url]{flex:1 1 320px;min-width:0;padding:10px 12px;font-size:15px;bord
 button{padding:10px 18px;font-size:15px;border:0;border-radius:8px;background:var(--accent);color:#fff;cursor:pointer}
 button:disabled{opacity:.5;cursor:wait}
 button.link{background:none;color:var(--accent);padding:0;font-size:13px;text-decoration:underline}
+#picker{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0}
+#picker[hidden]{display:none}
+#picker select{flex:1 1 280px;min-width:0;max-width:100%;padding:8px 10px;font-size:14px;border:1px solid var(--line);
+  border-radius:8px;background:var(--panel);color:var(--text)}
 .status{min-height:1.5em;font-size:14px;margin:6px 0} .status.err{color:var(--bad)}
 .scroll{overflow-x:auto}
 table{border-collapse:collapse;width:100%;font-size:13px;margin:6px 0;background:var(--panel)}
@@ -61,13 +65,18 @@ summary{cursor:pointer;padding:4px 0}
     <button id="go" type="submit">解析</button>
   </form>
   <div class="sub" id="auth"></div>
+  <div id="picker" hidden>
+    <select id="reports" aria-label="自分がアップロードしたログ"></select>
+    <select id="fights" aria-label="プル" hidden></select>
+    <button type="button" class="link" id="more" hidden>もっと見る</button>
+  </div>
   <div class="status" id="status" role="status" aria-live="polite"></div>
   <div id="result"></div>
 </main>
 <!-- 更新したら APP_VERSION と ?v= を変える（ブラウザに古い JS・テンプレートが残らないように） -->
-<script>window.APP_VERSION = "2026-11-29k";</script>
-<script src="config.js?v=2026-11-29k"></script>
-<script src="stratpos.js?v=2026-11-29k"></script>
-<script src="miss.js?v=2026-11-29k"></script>
+<script>window.APP_VERSION = "2026-11-29l";</script>
+<script src="config.js?v=2026-11-29l"></script>
+<script src="stratpos.js?v=2026-11-29l"></script>
+<script src="miss.js?v=2026-11-29l"></script>
 </body>
 </html>

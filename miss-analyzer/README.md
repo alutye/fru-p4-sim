@@ -20,6 +20,8 @@ FF Logs のレポートURLを貼ると、誰がどこでミスったかをHTML�
 https://alutye.github.io/fru-sim/miss-analyzer/ を開いてURLを貼り「解析」。
 初回だけ FF Logs へのログインを求められます（各自の FF Logs アカウント。APIキーは不要）。
 解析結果のページURL（`?url=...` 付き）をそのまま共有できます（開いた人も各自ログインが必要）。
+ログイン中は、URL 欄の下に「自分がアップロードしたログ」の一覧が出ます。ログを選ぶとプルの一覧が出て、
+選んだログ・プルの URL が URL 欄に入ります（以前ログインした人は「ログインし直す」から一度ログインし直してください）。
 
 ### 設置する人向け（最初の1回だけ）
 1. https://www.fflogs.com/api/clients →「Create Client」
