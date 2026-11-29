@@ -533,11 +533,6 @@ function renderSnapshot(snap, players) {
       `stroke="var(--bait)" stroke-width="2" opacity=".85"/>`);
   }
   for (const pid of snap.players) {
-    const tr = pos.get(pid);
-    if (tr.length > 1) g.push(`<polyline points="${tr.map(([, x, y]) => `${X(x)},${Y(y)}`).join(" ")}" fill="none" ` +
-      `stroke="${roleColor(players.get(Number(pid)).subType)}" stroke-width="1.5" opacity=".45"/>`);
-  }
-  for (const pid of snap.players) {
     const a = players.get(Number(pid)), [, x, y] = last(pid), dead = snap.dead.has(pid), j = job(a.subType);
     g.push(`<g><title>${esc(a.name)}（${esc(j)}）${dead ? "・死亡" : ""} x=${x.toFixed(1)} y=${y.toFixed(1)}</title>` +
       (dead ? `<circle cx="${X(x)}" cy="${Y(y)}" r="13.5" fill="none" stroke="var(--dead)" stroke-width="2.5"/>` : "") +
@@ -555,7 +550,7 @@ function renderSnapshot(snap, players) {
   }
   return `<div class="snap"><div><b>${esc(snap.time)} ${esc(snap.ability)}</b> の瞬間の立ち位置${btTxt}</div>${g.join("")}` +
     `<p class="sub">● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ ` +
-    `細線=直前${POS_TRAIL_MS / 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ ` +
+    `◆紫=ボス ◆水色=鏡・砂時計 ／ ` +
     (bt ? (bt.kind === "fan" ? "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ "
       : "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ ") : "") +
     (exp.size ? "点線の〇=野良主流の担当位置（クリアした人の中央値）／ " : "") +
