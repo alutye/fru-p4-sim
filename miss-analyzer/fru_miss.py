@@ -153,18 +153,24 @@ query($code:String!,$f:[Int]!,$s:Float!,$e:Float!){
 
 def fetch_positions(api, code, fight, t_end, players):
     """t_end までの POS_TRAIL_MS 間の座標を、イベントの source/targetResources から集める。
-    戻り値: ({actorID: [(ts, x, y), ...]}（x, y はヤルム）, プレイヤーが攻撃した相手の回数)"""
+    戻り値: ({キー: [(ts, x, y), ...]}（x, y はヤルム）, プレイヤーが攻撃した相手の回数)
+    キーはプレイヤーなら actorID、敵なら (actorID, instance)。
+    鏡などは同じ actorID に複数の個体（instance）がいるので分けて扱う。"""
     d = api.gql(POS_Q, {"code": code, "f": [fight["id"]],
                         "s": t_end - POS_TRAIL_MS, "e": t_end + 1})
+    def key(e, side):
+        aid = e.get(side + "ID")
+        return aid if aid in players else (aid, e.get(side + "Instance") or 1)
+
     pos = defaultdict(list)
     attacked = Counter()
     for e in d["reportData"]["report"]["events"]["data"]:
         if e.get("type") == "damage" and e.get("sourceID") in players and e.get("targetID") not in players:
-            attacked[e.get("targetID")] += 1
+            attacked[key(e, "target")] += 1
         for side in ("source", "target"):
             r, aid = e.get(side + "Resources"), e.get(side + "ID")
             if r and "x" in r and aid is not None and aid >= 0:
-                pos[aid].append((e["timestamp"], r["x"] / 100, r["y"] / 100))
+                pos[key(e, side)].append((e["timestamp"], r["x"] / 100, r["y"] / 100))
     for v in pos.values():
         v.sort()
     return pos, attacked
@@ -328,15 +334,16 @@ def build_snapshots(api, code, fight, rows, players, npcs):
     snaps = []
     for t, kid, kname, dead in moments:
         pos, attacked = fetch_positions(api, code, fight, t, players)
-        boss = next((aid for aid, _ in attacked.most_common()
-                     if aid in npcs and aid in pos and npcs[aid].get("gameID", 0) < HELPER_GAME_ID), None)
+        def visible_npc(k):
+            return k not in players and k[0] in npcs and npcs[k[0]].get("gameID", 0) < HELPER_GAME_ID
+
+        boss = next((k for k, _ in attacked.most_common() if k in pos and visible_npc(k)), None)
         snaps.append({
             "time": mmss(t - fight["startTime"]), "ability": kname, "dead": dead,
             "pos": dict(pos),
             "players": [pid for pid in players if pid in pos],
-            "enemies": [(aid, "ボス" if aid == boss else npcs[aid]["name"], aid == boss) for aid in pos
-                        if aid in npcs and npcs[aid].get("gameID", 0) < HELPER_GAME_ID
-                        and (aid == boss or npcs[aid]["name"] in MAP_NPC_NAMES)],
+            "enemies": [(k, "ボス" if k == boss else npcs[k[0]]["name"], k == boss) for k in pos
+                        if visible_npc(k) and (k == boss or npcs[k[0]]["name"] in MAP_NPC_NAMES)],
         })
     return snaps
 
