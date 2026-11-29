@@ -29,6 +29,7 @@ const StratPos = (() => {
   ]);
   const DEATH_PRE_MS = 500, DEATH_POST_MS = 3000;  // stratpos.py の death_near
   const deathNear = (run, t) => [...run.deaths.values()].some((d) => t - DEATH_PRE_MS <= d && d <= t + DEATH_POST_MS);
+  const HM_WINDOW_MS = 25000;  // 頭上マーカーは、ついてからこの時間を「ついている」とみなす
   const SIG_LEAD_MS = 500, SIG_MAJ = 0.9, SIG_MIN_N = 5, SIG_PEN = 4.0;
   // デバフの種類：同じデバフでも長さ（秒）で処理が変わるので「gameID@秒」で分ける（stratpos.py の sig_key）
   const sigKey = (e) => (e.duration ? `${e.abilityGameID}@${pyRound(e.duration / 1000)}` : String(e.abilityGameID));
@@ -61,6 +62,14 @@ const StratPos = (() => {
         }
       }
       if (e.type === "death" && players.has(e.targetID) && !deaths.has(e.targetID)) deaths.set(e.targetID, e.timestamp);
+      if (e.type === "headmarker") {
+        // 頭上マーカー：ついた人は sourceID（targetID は -1）。種類は「hm番号」
+        const pid = players.has(e.targetID) ? e.targetID : e.sourceID;
+        if (players.has(pid)) {
+          if (!debuffs.has(pid)) debuffs.set(pid, []);
+          debuffs.get(pid).push([`hm${e.markerID}`, e.timestamp, e.timestamp + HM_WINDOW_MS, null]);
+        }
+      }
       if ((e.type === "applydebuff" || e.type === "removedebuff") && SIG_DEBUFFS.has(e.abilityGameID) && players.has(e.targetID)) {
         if (!debuffs.has(e.targetID)) debuffs.set(e.targetID, []);
         const lst = debuffs.get(e.targetID);

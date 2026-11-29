@@ -60,6 +60,7 @@ SIG_DEBUFFS = {
 }
 DEATH_PRE_MS = 500         # only_deaths：ギミックが当たったこの時間前から
 DEATH_POST_MS = 3000       #   この時間後までに死亡があれば「死亡が発生したギミック」
+HM_WINDOW_MS = 25000       # 頭上マーカーは、ついてからこの時間を「ついている」とみなす（ログに消えた記録が無い）
 SIG_LEAD_MS = 500          # この時間前についていたデバフで見る（解決と同時に消えるデバフのため）
 SIG_MAJ = 0.9              # 担当位置のクリアの人のこの割合以上が持っていた（持っていなかった）デバフを条件にする
 SIG_MIN_N = 5              # デバフの条件を作るのに必要なクリア数
@@ -113,6 +114,11 @@ class Run:
                     self.ntracks[key].append((e["timestamp"], r["x"] / 100, r["y"] / 100))
             if e.get("type") == "death" and e.get("targetID") in players:
                 self.deaths.setdefault(e["targetID"], e["timestamp"])
+            if e.get("type") == "headmarker":
+                # 頭上マーカー：ついた人は sourceID（targetID は -1）。種類は「hm番号」
+                pid = e.get("targetID") if e.get("targetID") in players else e.get("sourceID")
+                if pid in players:
+                    self.debuffs[pid].append([f"hm{e.get('markerID')}", e["timestamp"], e["timestamp"] + HM_WINDOW_MS, None])
             if e.get("type") in ("applydebuff", "removedebuff") and e.get("abilityGameID") in SIG_DEBUFFS \
                     and e.get("targetID") in players:
                 lst = self.debuffs[e["targetID"]]
@@ -653,8 +659,9 @@ def learn_checkpoint(key, hits, runs, names):
     ds = {d for tp in tight for c in tp.get("debuffs", []) for d in c}
     if ds:
         base = lambda d: int(d.split("@")[0])
-        multi = Counter(base(d) for d in ds)
-        cp["debuff_names"] = {d: names.get(base(d), d) + (f"（{d.split('@')[1]}秒）" if multi[base(d)] > 1 and "@" in d else "")
+        multi = Counter(base(d) for d in ds if not d.startswith("hm"))
+        cp["debuff_names"] = {d: f"頭上マーカー{d[2:]}" if d.startswith("hm") else
+                              names.get(base(d), d) + (f"（{d.split('@')[1]}秒）" if multi[base(d)] > 1 and "@" in d else "")
                               for d in sorted(ds)}
     if rot_bait:
         cp["rot_bait"] = rot_bait
