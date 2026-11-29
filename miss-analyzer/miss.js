@@ -1,0 +1,535 @@
+// FF Logs ミス解析（Web版）
+// fru_miss.py と同じ判定をブラウザだけで行う。認証は FF Logs ログイン（OAuth PKCE）。
+"use strict";
+
+const AUTH_URL = "https://www.fflogs.com/oauth/authorize";
+const TOKEN_URL = "https://www.fflogs.com/oauth/token";
+const API_BASE = "https://ja.fflogs.com/api/v2/";  // ja: 日本語のスキル名・敵名で返る
+const SITE = "https://ja.fflogs.com";
+const TOKEN_KEY = "fflogs_token";
+
+// ---------------------------------------------------------------- 判定の設定
+const MISTAKE_DEBUFFS = {
+  "被ダメージ上昇": "被ダメ上昇", "Vulnerability Up": "被ダメ上昇",
+  "ダメージ低下": "与ダメ低下", "Damage Down": "与ダメ低下",
+};
+const WIPE_TAIL_MS = 5000;     // 全滅プルの終了5秒以内の死亡は「全滅時」
+const MASS_DEATH_MS = 2000;    // 同じ攻撃でこの時間内に
+const MASS_DEATH_MIN = 2;      // この人数以上死んだら「巻き込み死」
+const POS_TRAIL_MS = 3000;     // 立ち位置図の軌跡の長さ
+const MAP_NPC_NAMES = new Set(["氷面鏡", "Frozen Mirror"]);
+const HELPER_GAME_ID = 2000000;  // これ以上の gameID は見えない補助オブジェクト
+const BAIT_ANGLE_TOL = 15;     // 度
+const BAIT_MAX_DIST = 8;       // ヤルム
+
+const JOBS = {
+  Paladin: "ナイト", Warrior: "戦士", DarkKnight: "暗黒", Gunbreaker: "ガンブレ",
+  WhiteMage: "白", Scholar: "学者", Astrologian: "占星", Sage: "賢者",
+  Monk: "モンク", Dragoon: "竜", Ninja: "忍者", Samurai: "侍", Reaper: "リーパー",
+  Viper: "ヴァイパー", Bard: "詩人", Machinist: "機工", Dancer: "踊り子",
+  BlackMage: "黒", Summoner: "召喚", RedMage: "赤", Pictomancer: "ピクト", BlueMage: "青",
+};
+const ROLE_ORDER = Object.keys(JOBS);
+const TANKS = new Set(["Paladin", "Warrior", "DarkKnight", "Gunbreaker"]);
+const HEALERS = new Set(["WhiteMage", "Scholar", "Astrologian", "Sage"]);
+
+// ---------------------------------------------------------------- 小物
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const mmss = (ms) => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+const job = (sub) => JOBS[sub] || sub;
+const fmt = (n) => n.toLocaleString("ja-JP");
+const store = {
+  get(k, area = localStorage) { try { return JSON.parse(area.getItem(k)); } catch { return null; } },
+  set(k, v, area = localStorage) { try { area.setItem(k, JSON.stringify(v)); } catch { /* 保存できない環境 */ } },
+  del(k, area = localStorage) { try { area.removeItem(k); } catch { /* noop */ } },
+};
+function status(msg, isErr = false) {
+  const el = $("#status");
+  el.textContent = msg;
+  el.className = isErr ? "status err" : "status";
+}
+
+// ---------------------------------------------------------------- 認証（PKCE）
+function b64url(bytes) {
+  return btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function redirectUri() { return location.origin + location.pathname; }
+
+function validToken() {
+  const t = store.get(TOKEN_KEY);
+  return t && t.access_token && t.expires_at > Date.now() + 60000 ? t : null;
+}
+
+async function login(pendingUrl) {
+  const cid = window.FFLOGS_CLIENT_ID;
+  if (!cid) {
+    status("管理者向け：config.js に FF Logs の Public Client ID が設定されていません。", true);
+    return;
+  }
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const challenge = b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  const state = b64url(crypto.getRandomValues(new Uint8Array(16)));
+  store.set("fflogs_pkce", { verifier, state, pendingUrl }, sessionStorage);
+  const q = new URLSearchParams({
+    client_id: cid, code_challenge: challenge, code_challenge_method: "S256",
+    state, redirect_uri: redirectUri(), response_type: "code",
+  });
+  location.href = `${AUTH_URL}?${q}`;
+}
+
+async function finishLogin(params) {
+  const pk = store.get("fflogs_pkce", sessionStorage);
+  store.del("fflogs_pkce", sessionStorage);
+  history.replaceState(null, "", redirectUri() + (pk && pk.pendingUrl ? `?url=${encodeURIComponent(pk.pendingUrl)}` : ""));
+  if (params.get("error")) throw new Error("FF Logs のログインがキャンセルされました");
+  if (!pk || pk.state !== params.get("state")) throw new Error("ログインの確認に失敗しました。もう一度お試しください");
+  const r = await fetch(TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code", client_id: window.FFLOGS_CLIENT_ID,
+      code_verifier: pk.verifier, redirect_uri: redirectUri(), code: params.get("code"),
+    }),
+  });
+  if (!r.ok) throw new Error(`トークン取得に失敗しました（${r.status}）`);
+  const j = await r.json();
+  store.set(TOKEN_KEY, { access_token: j.access_token, expires_at: Date.now() + j.expires_in * 1000, api: "user" });
+  return pk.pendingUrl;
+}
+
+function logout() { store.del(TOKEN_KEY); renderAuth(); }
+
+function renderAuth() {
+  const t = validToken();
+  $("#auth").innerHTML = t
+    ? `FF Logs にログイン中 <button type="button" class="link" id="logout">ログアウト</button>`
+    : `解析には FF Logs へのログインが必要です（初回のみ）`;
+  const b = $("#logout");
+  if (b) b.onclick = logout;
+}
+
+// ---------------------------------------------------------------- API
+async function gql(query, variables) {
+  const t = validToken();
+  if (!t) throw Object.assign(new Error("ログインが必要です"), { needLogin: true });
+  const r = await fetch(API_BASE + (t.api || "user"), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${t.access_token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ query, variables }),
+  });
+  if (r.status === 401) { store.del(TOKEN_KEY); throw Object.assign(new Error("ログインの有効期限が切れました"), { needLogin: true }); }
+  if (!r.ok) throw new Error(`FF Logs API エラー ${r.status}`);
+  const j = await r.json();
+  if (j.errors) throw new Error(`FF Logs API エラー: ${j.errors[0].message}（非公開ログは解析できません）`);
+  return j.data;
+}
+
+const REPORT_Q = `
+query($code:String!){ reportData{ report(code:$code){
+  title startTime
+  fights(killType:Encounters){ id encounterID name startTime endTime kill
+    fightPercentage lastPhase phaseTransitions{ id startTime } }
+  phases{ encounterID phases{ id name } }
+  masterData(translate:true){
+    actors(type:"Player"){ id name subType server }
+    npcs: actors(type:"NPC"){ id name gameID }
+    abilities{ gameID name } }
+}}}`;
+
+const EVENTS_Q = `
+query($code:String!,$f:[Int]!,$dt:EventDataType!,$h:HostilityType!,$s:Float!,$e:Float!){
+ reportData{ report(code:$code){
+  events(fightIDs:$f,dataType:$dt,hostilityType:$h,startTime:$s,endTime:$e,limit:10000,translate:true){
+    data nextPageTimestamp }}}}`;
+
+const POS_Q = `
+query($code:String!,$f:[Int]!,$s:Float!,$e:Float!){
+ reportData{ report(code:$code){
+  events(fightIDs:$f,hostilityType:Friendlies,startTime:$s,endTime:$e,limit:10000,includeResources:true){
+    data }}}}`;
+
+async function fetchEvents(code, fight, dataType) {
+  const out = [];
+  let start = fight.startTime;
+  while (start != null) {
+    const d = await gql(EVENTS_Q, { code, f: [fight.id], dt: dataType, h: "Friendlies", s: start, e: fight.endTime });
+    const ev = d.reportData.report.events;
+    out.push(...ev.data);
+    start = ev.nextPageTimestamp;
+  }
+  return out;
+}
+
+// 座標のキー：プレイヤーは actorID、敵は "actorID:instance"（鏡などは同じIDに複数個体がいる）
+async function fetchPositions(code, fight, tEnd, players) {
+  const d = await gql(POS_Q, { code, f: [fight.id], s: tEnd - POS_TRAIL_MS, e: tEnd + 1 });
+  const key = (e, side) => {
+    const id = e[side + "ID"];
+    return players.has(id) ? String(id) : `${id}:${e[side + "Instance"] || 1}`;
+  };
+  const pos = new Map();
+  const attacked = new Map();
+  for (const e of d.reportData.report.events.data) {
+    if (e.type === "damage" && players.has(e.sourceID) && !players.has(e.targetID)) {
+      const k = key(e, "target");
+      attacked.set(k, (attacked.get(k) || 0) + 1);
+    }
+    for (const side of ["source", "target"]) {
+      const r = e[side + "Resources"], id = e[side + "ID"];
+      if (r && "x" in r && id != null && id >= 0) {
+        const k = key(e, side);
+        if (!pos.has(k)) pos.set(k, []);
+        pos.get(k).push([e.timestamp, r.x / 100, r.y / 100]);
+      }
+    }
+  }
+  for (const v of pos.values()) v.sort((a, b) => a[0] - b[0]);
+  return { pos, attacked };
+}
+
+function parseUrl(text) {
+  text = text.trim();
+  const m = text.match(/reports\/([A-Za-z0-9]{16})/) || text.match(/^([A-Za-z0-9]{16})$/);
+  if (!m) throw new Error("FF Logs のレポートURLが読み取れませんでした");
+  const f = text.match(/fight=(\d+|last)/);
+  return { code: m[1], fightSel: f ? f[1] : null };
+}
+
+// ---------------------------------------------------------------- 解析
+async function analyze(code, fightSel) {
+  status("レポート情報を取得中…");
+  const rep = (await gql(REPORT_Q, { code })).reportData.report;
+  if (!rep) throw new Error("レポートが見つかりません（URL違い or 非公開）");
+  let fights = rep.fights;
+  if (!fights.length) throw new Error("このレポートにボス戦が見つかりません");
+  if (fightSel === "last") fights = [fights[fights.length - 1]];
+  else if (fightSel) {
+    fights = fights.filter((f) => f.id === Number(fightSel));
+    if (!fights.length) throw new Error(`fight=${fightSel} が見つかりません`);
+  }
+  const players = new Map(rep.masterData.actors.map((a) => [a.id, a]));
+  const npcs = new Map((rep.masterData.npcs || []).map((a) => [a.id, a]));
+  const abil = new Map(rep.masterData.abilities.map((a) => [a.gameID, a.name]));
+  const phaseNames = {};
+  for (const p of rep.phases || []) phaseNames[p.encounterID] = Object.fromEntries(p.phases.map((ph) => [ph.id, ph.name]));
+  const pname = (id) => (players.get(id) || {}).name || `#${id}`;
+  const phaseAt = (f, ts) => {
+    let cur = null;
+    for (const t of f.phaseTransitions || []) if (t.startTime <= ts) cur = t.id;
+    return cur == null ? "" : ((phaseNames[f.encounterID] || {})[cur] || `P${cur}`);
+  };
+
+  const pulls = [];
+  for (const [i, f] of fights.entries()) {
+    status(`プル #${f.id} を解析中…（${i + 1}/${fights.length}）`);
+    const [deathEv, dmgEv, debuffEv] = await Promise.all([
+      fetchEvents(code, f, "Deaths"), fetchEvents(code, f, "DamageTaken"), fetchEvents(code, f, "Debuffs")]);
+    const deaths = deathEv.filter((e) => e.type === "death" && players.has(e.targetID)).sort((a, b) => a.timestamp - b.timestamp);
+    const dmg = dmgEv.filter((e) => e.type === "damage" && players.has(e.targetID));
+    const debuffs = debuffEv.filter((e) => (e.type === "applydebuff" || e.type === "applydebuffstack") && players.has(e.targetID));
+    const hitsBy = new Map();
+    for (const e of dmg) { if (!hitsBy.has(e.targetID)) hitsBy.set(e.targetID, []); hitsBy.get(e.targetID).push(e); }
+
+    const deathRows = deaths.map((d, n) => {
+      const ts = d.timestamp;
+      const prior = (hitsBy.get(d.targetID) || []).filter((h) => ts - 10000 <= h.timestamp && h.timestamp <= ts);
+      const lastHits = prior.slice(-3);
+      let kid = d.killingAbilityGameID || d.abilityGameID;
+      if (!kid && lastHits.length) kid = lastHits[lastHits.length - 1].abilityGameID;
+      const killer = kid ? (abil.get(kid) || "不明") : "不明（デバフ/即死など）";
+      const kh = prior.filter((h) => h.abilityGameID === kid);
+      return {
+        n: n + 1, pid: d.targetID, name: pname(d.targetID), ts,
+        killTs: kh.length ? kh[kh.length - 1].timestamp : ts, killId: kid,
+        time: mmss(ts - f.startTime), phase: phaseAt(f, ts), ability: killer,
+        wipeTail: !f.kill && f.endTime - ts <= WIPE_TAIL_MS, mass: 0,
+        hits: lastHits.map((h) => ({
+          ability: abil.get(h.abilityGameID) || "?", amount: (h.amount || 0) + (h.absorbed || 0),
+          overkill: h.overkill || 0, time: mmss(h.timestamp - f.startTime),
+        })),
+      };
+    });
+    markMassDeaths(deathRows);
+
+    const debuffRows = [];
+    for (const e of debuffs.sort((a, b) => a.timestamp - b.timestamp)) {
+      const nm = abil.get(e.abilityGameID) || "";
+      if (!(nm in MISTAKE_DEBUFFS)) continue;
+      const cause = (hitsBy.get(e.targetID) || []).filter((h) => e.timestamp - h.timestamp >= 0 && e.timestamp - h.timestamp <= 1000);
+      debuffRows.push({
+        pid: e.targetID, name: pname(e.targetID), kind: MISTAKE_DEBUFFS[nm], debuff: nm,
+        time: mmss(e.timestamp - f.startTime), phase: phaseAt(f, e.timestamp),
+        cause: cause.length ? (abil.get(cause[cause.length - 1].abilityGameID) || "?") : "?",
+      });
+    }
+
+    const snaps = await buildSnapshots(code, f, deathRows, players, npcs);
+    pulls.push({
+      id: f.id, kill: f.kill, percent: f.fightPercentage, duration: mmss(f.endTime - f.startTime),
+      lastPhase: (phaseNames[f.encounterID] || {})[f.lastPhase] || "",
+      deaths: deathRows, debuffs: debuffRows, snaps,
+      link: `${SITE}/reports/${code}?fight=${f.id}&type=deaths`,
+    });
+  }
+  return { rep, players, pulls };
+}
+
+// 同じ死因で短時間に複数人が死んだ死亡は「巻き込み」（原因は別の人のことが多い）
+function markMassDeaths(rows) {
+  const real = rows.filter((d) => !d.wipeTail && !d.ability.startsWith("不明"));
+  for (const d of real) {
+    const g = real.filter((x) => x.ability === d.ability && Math.abs(x.ts - d.ts) <= MASS_DEATH_MS);
+    if (g.length >= MASS_DEATH_MIN) d.mass = g.length;
+  }
+}
+
+async function buildSnapshots(code, fight, rows, players, npcs) {
+  const real = rows.filter((d) => !d.wipeTail);
+  const moments = [];
+  for (const d of real) {
+    if (moments.some((m) => m.kid === d.killId && Math.abs(d.killTs - m.t) <= MASS_DEATH_MS)) continue;
+    if (d.mass) {
+      const g = real.filter((x) => x.killId === d.killId && Math.abs(x.killTs - d.killTs) <= MASS_DEATH_MS);
+      moments.push({ t: Math.max(...g.map((x) => x.killTs)), kid: d.killId, name: d.ability, dead: new Set(g.map((x) => String(x.pid))) });
+    } else if (!moments.length) {
+      moments.push({ t: d.killTs, kid: d.killId, name: d.ability, dead: new Set([String(d.pid)]) });
+    }
+  }
+  const snaps = [];
+  for (const m of moments) {
+    const { pos, attacked } = await fetchPositions(code, fight, m.t, players);
+    const visibleNpc = (k) => {
+      if (!k.includes(":")) return false;
+      const a = npcs.get(Number(k.split(":")[0]));
+      return a && (a.gameID || 0) < HELPER_GAME_ID;
+    };
+    const boss = [...attacked.entries()].sort((a, b) => b[1] - a[1]).map(([k]) => k)
+      .find((k) => pos.has(k) && visibleNpc(k)) || null;
+    const enemies = [...pos.keys()].filter((k) => visibleNpc(k) &&
+      (k === boss || MAP_NPC_NAMES.has(npcs.get(Number(k.split(":")[0])).name)))
+      .map((k) => ({ key: k, name: k === boss ? "ボス" : npcs.get(Number(k.split(":")[0])).name, boss: k === boss }));
+    const mirrors = enemies.filter((e) => !e.boss).map((e) => e.key);
+    snaps.push({
+      time: mmss(m.t - fight.startTime), ability: m.name, dead: m.dead, pos,
+      players: [...players.keys()].map(String).filter((k) => pos.has(k)),
+      enemies,
+      baiter: m.dead.size >= MASS_DEATH_MIN ? findBaiter(pos, mirrors, m.dead, players) : null,
+    });
+  }
+  return snaps;
+}
+
+const bearing = (s, d) => ((Math.atan2(d[0] - s[0], -(d[1] - s[1])) * 180 / Math.PI) + 360) % 360;
+const angleDiff = (a, b) => Math.abs(((a - b + 540) % 360) - 180);
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+
+// 鏡の扇は「鏡→対象者」を結んだ方向に出る。鏡の近くにいて、その延長線上に死者が並ぶ人を探す
+function findBaiter(pos, mirrors, dead, players) {
+  const last = (k) => pos.get(k)[pos.get(k).length - 1].slice(1);
+  const victims = [...dead].filter((k) => pos.has(k)).map(last);
+  if (!victims.length) return null;
+  let best = null;
+  for (const m of mirrors) {
+    const mp = last(m);
+    for (const id of players.keys()) {
+      const k = String(id);
+      if (dead.has(k) || !pos.has(k)) continue;
+      const pp = last(k);
+      const dd = dist(mp, pp);
+      if (dd > BAIT_MAX_DIST || victims.some((v) => dist(mp, v) < dd)) continue;
+      const b = bearing(mp, pp);
+      const dev = Math.max(...victims.map((v) => angleDiff(b, bearing(mp, v))));
+      if (dev <= BAIT_ANGLE_TOL && (!best || dev < best.dev)) best = { pid: k, mirror: m, dev };
+    }
+  }
+  return best;
+}
+
+function summarize(players, pulls) {
+  const stat = new Map([...players.keys()].map((id) => [String(id), {}]));
+  const inc = (pid, k) => { const s = stat.get(String(pid)); s[k] = (s[k] || 0) + 1; };
+  const byMech = new Map();
+  const mech = (k, name) => { if (!byMech.has(k)) byMech.set(k, new Map()); const c = byMech.get(k); c.set(name, (c.get(name) || 0) + 1); };
+  for (const p of pulls) {
+    const real = p.deaths.filter((d) => !d.wipeTail);
+    if (real.length && !real[0].mass) inc(real[0].pid, "first");
+    for (const d of p.deaths) {
+      if (d.wipeTail) inc(d.pid, "tail");
+      else if (d.mass) { inc(d.pid, "mass"); mech(`${d.phase}｜${d.ability}（同時死・巻き込み）`, d.name); }
+      else { inc(d.pid, "death"); mech(`${d.phase}｜${d.ability}`, d.name); }
+    }
+    for (const s of p.snaps) if (s.baiter) inc(s.baiter.pid, "bait");
+    for (const b of p.debuffs) { inc(b.pid, b.kind); mech(`${b.phase}｜${b.cause}（${b.kind}）`, b.name); }
+  }
+  return { stat, byMech };
+}
+
+// ---------------------------------------------------------------- 描画
+const roleColor = (sub) => TANKS.has(sub) ? "var(--tank)" : HEALERS.has(sub) ? "var(--healer)" : "var(--dps)";
+
+function renderSnapshot(snap, players) {
+  const pos = snap.pos;
+  const last = (k) => pos.get(k)[pos.get(k).length - 1];
+  const shown = [...snap.players, ...snap.enemies.map((e) => e.key)];
+  if (!shown.length) return "<p class='sub'>座標データがありません</p>";
+  const cx = 100, cy = 100;  // 絶・零式のフィールド中心
+  const half = Math.max(20, ...shown.map((k) => Math.max(Math.abs(last(k)[1] - cx), Math.abs(last(k)[2] - cy)) + 3));
+  const W = 460, k = W / (2 * half);
+  const X = (x) => ((x - cx + half) * k).toFixed(1), Y = (y) => ((y - cy + half) * k).toFixed(1);
+  const g = [`<svg viewBox="0 0 ${W} ${W}" class="map" role="img" aria-label="${esc(snap.time)} ${esc(snap.ability)} 時点の立ち位置">`,
+    `<rect width="${W}" height="${W}" fill="var(--map-bg)"/>`,
+    `<circle cx="${X(cx)}" cy="${Y(cy)}" r="${(20 * k).toFixed(1)}" fill="none" stroke="var(--map-line)"/>`,
+    `<line x1="${X(cx)}" y1="0" x2="${X(cx)}" y2="${W}" stroke="var(--map-grid)"/>`,
+    `<line x1="0" y1="${Y(cy)}" x2="${W}" y2="${Y(cy)}" stroke="var(--map-grid)"/>`,
+    `<text x="${(+X(cx) + 4).toFixed(1)}" y="14" fill="var(--muted)" font-size="12">N</text>`];
+  for (const e of snap.enemies) {
+    const [, x, y] = last(e.key);
+    const [col, sz] = e.boss ? ["var(--boss)", 14] : ["var(--mirror)", 10];
+    g.push(`<rect x="${(+X(x) - sz / 2).toFixed(1)}" y="${(+Y(y) - sz / 2).toFixed(1)}" width="${sz}" height="${sz}" ` +
+      `transform="rotate(45 ${X(x)} ${Y(y)})" fill="${col}"><title>${esc(e.name)}</title></rect>`);
+  }
+  const bt = snap.baiter;
+  if (bt) {
+    const [mx, my] = last(bt.mirror).slice(1), [bx, by] = last(bt.pid).slice(1);
+    const far = Math.max(...[...snap.dead].filter((d) => pos.has(d)).map((d) => dist([mx, my], last(d).slice(1))));
+    const n = dist([mx, my], [bx, by]) || 1;
+    g.push(`<line x1="${X(mx)}" y1="${Y(my)}" x2="${X(mx + (bx - mx) / n * far)}" y2="${Y(my + (by - my) / n * far)}" ` +
+      `stroke="var(--bait)" stroke-width="2" opacity=".85"/>`);
+  }
+  for (const pid of snap.players) {
+    const tr = pos.get(pid);
+    if (tr.length > 1) g.push(`<polyline points="${tr.map(([, x, y]) => `${X(x)},${Y(y)}`).join(" ")}" fill="none" ` +
+      `stroke="${roleColor(players.get(Number(pid)).subType)}" stroke-width="1.5" opacity=".45"/>`);
+  }
+  for (const pid of snap.players) {
+    const a = players.get(Number(pid)), [, x, y] = last(pid), dead = snap.dead.has(pid), j = job(a.subType);
+    g.push(`<g><title>${esc(a.name)}（${esc(j)}）${dead ? "・死亡" : ""} x=${x.toFixed(1)} y=${y.toFixed(1)}</title>` +
+      (dead ? `<circle cx="${X(x)}" cy="${Y(y)}" r="13.5" fill="none" stroke="var(--dead)" stroke-width="2.5"/>` : "") +
+      `<circle cx="${X(x)}" cy="${Y(y)}" r="10" fill="${roleColor(a.subType)}" stroke="var(--map-bg)" stroke-width="1.5"/>` +
+      `<text x="${X(x)}" y="${(+Y(y) + 4.5).toFixed(1)}" text-anchor="middle" fill="#fff" font-size="12" font-weight="700">${esc(j.slice(0, 1))}</text></g>`);
+  }
+  g.push("</svg>");
+  let btTxt = "";
+  if (bt) {
+    const a = players.get(Number(bt.pid));
+    btTxt = ` ／ 誘導者の可能性：<b class="bad">${esc(a.name)}（${esc(job(a.subType))}）</b>` +
+      `<span class="muted">（鏡→本人の延長線から死者が最大${Math.round(bt.dev)}°以内）</span>`;
+  }
+  return `<div class="snap"><div><b>${esc(snap.time)} ${esc(snap.ability)}</b> の瞬間の立ち位置${btTxt}</div>${g.join("")}` +
+    `<p class="sub">● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ ` +
+    `細線=直前${POS_TRAIL_MS / 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡 ／ ` +
+    (bt ? "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ " : "") +
+    "上が北。点に触れると名前と座標</p></div>";
+}
+
+function render({ rep, players, pulls }, code) {
+  const { stat, byMech } = summarize(players, pulls);
+  const S = (pid, k) => stat.get(String(pid))[k] || 0;
+  let order = [...players.keys()].sort((a, b) => {
+    const ra = ROLE_ORDER.indexOf(players.get(a).subType), rb = ROLE_ORDER.indexOf(players.get(b).subType);
+    return (ra < 0 ? 99 : ra) - (rb < 0 ? 99 : rb) || players.get(a).name.localeCompare(players.get(b).name);
+  });
+  const active = new Set([...pulls.flatMap((p) => p.deaths.map((d) => d.pid)), ...pulls.flatMap((p) => p.debuffs.map((b) => b.pid))]);
+  order = order.filter((pid) => active.has(pid) || players.size <= 8);
+  order.sort((a, b) => (S(b, "first") + S(b, "bait")) - (S(a, "first") + S(a, "bait")) || S(b, "death") - S(a, "death") ||
+    (S(b, "被ダメ上昇") + S(b, "与ダメ低下")) - (S(a, "被ダメ上昇") + S(a, "与ダメ低下")));
+  const kills = pulls.filter((p) => p.kill).length;
+  const cell = (v, cls) => `<td class="n ${v ? cls : "muted"}">${v}</td>`;
+
+  const h = [`<h2 class="title">${esc(rep.title)}</h2>`,
+    `<p class="sub">${pulls.length} プル（クリア ${kills}）・<a href="${SITE}/reports/${code}" target="_blank" rel="noopener">FF Logsで開く</a>・` +
+    `全滅確定後${WIPE_TAIL_MS / 1000}秒以内の死亡は「全滅時」、同じ攻撃で${MASS_DEATH_MS / 1000}秒以内に${MASS_DEATH_MIN}人以上死んだものは「巻き込み死」として別集計</p>`];
+
+  h.push(`<h3>人別まとめ</h3><div class="scroll"><table><thead><tr><th>プレイヤー</th><th>ジョブ</th><th>最初に死んだ回数</th><th>死亡</th>` +
+    `<th>被ダメ上昇</th><th>与ダメ低下</th><th>誘導者の可能性</th><th class="muted">巻き込み死</th><th class="muted">全滅時の死亡</th></tr></thead><tbody>`);
+  for (const pid of order) {
+    const a = players.get(pid);
+    h.push(`<tr><td>${esc(a.name)}</td><td>${esc(job(a.subType))}</td>${cell(S(pid, "first"), "bad")}${cell(S(pid, "death"), "warn")}` +
+      `${cell(S(pid, "被ダメ上昇"), "warn")}${cell(S(pid, "与ダメ低下"), "warn")}${cell(S(pid, "bait"), "bad")}` +
+      `<td class="n muted">${S(pid, "mass")}</td><td class="n muted">${S(pid, "tail")}</td></tr>`);
+  }
+  h.push("</tbody></table></div>");
+
+  h.push(`<h3>ギミック別（どこで誰が）</h3><div class="scroll"><table><thead><tr><th>フェーズ｜原因</th><th>回数</th><th>内訳</th></tr></thead><tbody>`);
+  const mechs = [...byMech.entries()].map(([k, c]) => [k, c, [...c.values()].reduce((a, b) => a + b, 0)]).sort((a, b) => b[2] - a[2]).slice(0, 40);
+  for (const [k, c, total] of mechs) {
+    const who = [...c.entries()].sort((a, b) => b[1] - a[1]).map(([n, v]) => `${esc(n)}×${v}`).join("、");
+    h.push(`<tr><td>${esc(k)}</td><td class="n">${total}</td><td>${who}</td></tr>`);
+  }
+  if (!mechs.length) h.push(`<tr><td colspan="3" class="muted">なし</td></tr>`);
+  h.push("</tbody></table></div>");
+
+  h.push("<h3>プル別</h3>");
+  for (const p of pulls) {
+    const real = p.deaths.filter((d) => !d.wipeTail);
+    const res = p.kill ? `<span class="kill">クリア</span>` :
+      `<span class="wipe">全滅</span> ${esc(p.lastPhase)}${p.percent != null ? ` 残り${p.percent.toFixed(1)}%` : ""}`;
+    let first = "";
+    if (real.length && real[0].mass) {
+      const bt = p.snaps.find((s) => s.baiter)?.baiter;
+      first = ` ／ 最初の死亡：<b>${real[0].mass}人同時</b>（${esc(real[0].phase)} ${esc(real[0].ability)}）` +
+        (bt ? ` ／ 誘導者の可能性：<b class="bad">${esc(players.get(Number(bt.pid)).name)}</b>（${esc(job(players.get(Number(bt.pid)).subType))}）`
+          : `<span class="tag">巻き込み：誘導・立ち位置ミスの可能性</span>`);
+    } else if (real.length) {
+      first = ` ／ 最初の死亡：<b>${esc(real[0].name)}</b>（${esc(real[0].phase)} ${esc(real[0].ability)}）`;
+    }
+    h.push(`<details${pulls.length === 1 ? " open" : ""}><summary>#${p.id} ${res}（${p.duration}）${first}</summary>`);
+    h.push(`<p class="sub"><a href="${p.link}" target="_blank" rel="noopener">このプルをFF Logsで見る</a></p>`);
+    for (const s of p.snaps) h.push(renderSnapshot(s, players));
+    if (p.deaths.length) {
+      h.push(`<div class="scroll"><table><thead><tr><th>#</th><th>時間</th><th>フェーズ</th><th>死亡者</th><th>死因</th><th>直前の被弾（最大3件）</th></tr></thead><tbody>`);
+      for (const d of p.deaths) {
+        const hits = d.hits.map((x) => `${esc(x.time)} ${esc(x.ability)} ${fmt(x.amount)}` +
+          (x.overkill ? ` <span class="bad">(超過${fmt(x.overkill)})</span>` : "")).join("<br>") || `<span class="muted">なし</span>`;
+        const tag = d.wipeTail ? `<span class="tag">全滅時</span>` : d.mass ? `<span class="tag">巻き込み（${d.mass}人同時）</span>` : "";
+        h.push(`<tr class="${d.wipeTail ? "muted" : ""}"><td class="n">${d.n}</td><td>${d.time}</td><td>${esc(d.phase)}</td>` +
+          `<td>${esc(d.name)}${tag}</td><td>${esc(d.ability)}</td><td>${hits}</td></tr>`);
+      }
+      h.push("</tbody></table></div>");
+    }
+    if (p.debuffs.length) {
+      h.push(`<div class="scroll"><table><thead><tr><th>時間</th><th>フェーズ</th><th>対象</th><th>デバフ</th><th>直前の被弾（原因候補）</th></tr></thead><tbody>`);
+      for (const b of p.debuffs) h.push(`<tr><td>${b.time}</td><td>${esc(b.phase)}</td><td>${esc(b.name)}</td><td>${esc(b.debuff)}</td><td>${esc(b.cause)}</td></tr>`);
+      h.push("</tbody></table></div>");
+    }
+    if (!p.deaths.length && !p.debuffs.length) h.push(`<p class="sub">死亡・ミスデバフなし</p>`);
+    h.push("</details>");
+  }
+  h.push(`<p class="sub">※ 死亡と「被ダメージ上昇」「ダメージ低下」から機械的に判定しています。処理上わざと付くデバフや、` +
+    `他人のミスに巻き込まれた死亡も含まれるので、最終判断はプル別の詳細で確認してください。</p>`);
+  $("#result").innerHTML = h.join("");
+}
+
+// ---------------------------------------------------------------- 起動
+async function run(url) {
+  const btn = $("#go");
+  btn.disabled = true;
+  $("#result").innerHTML = "";
+  try {
+    const { code, fightSel } = parseUrl(url);
+    if (!validToken()) { status("FF Logs のログイン画面に移動します…"); await login(url); return; }
+    const data = await analyze(code, fightSel);
+    render(data, code);
+    status("");
+    history.replaceState(null, "", `${redirectUri()}?url=${encodeURIComponent(url)}`);
+  } catch (e) {
+    if (e.needLogin) { renderAuth(); status(`${e.message}。もう一度「解析」を押すとログイン画面に移動します。`, true); }
+    else status(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function init() {
+  const params = new URLSearchParams(location.search);
+  let url = params.get("url");
+  if (params.has("code") || params.has("error")) {
+    try { url = await finishLogin(params); } catch (e) { status(e.message, true); }
+  }
+  renderAuth();
+  $("#form").addEventListener("submit", (ev) => { ev.preventDefault(); run($("#url").value); });
+  if (url) { $("#url").value = url; if (validToken()) run(url); }
+}
+init();
