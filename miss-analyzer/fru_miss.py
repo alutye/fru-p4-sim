@@ -218,11 +218,14 @@ def load_strat():
     return json.loads(STRAT_PATH.read_text(encoding="utf-8"))
 
 
-def check_strat(api, code, fight, tm, players, npcs, abil, phase_at):
-    """野良主流のクリアログから作ったテンプレートと、このプルの立ち位置を比べる"""
+def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
+    """野良主流のクリアログから作ったテンプレートと、このプルの立ち位置を比べる。
+    snaps（死亡の瞬間の立ち位置図）には、近くに学習済みのギミックがあれば担当位置（"expected"）を付ける"""
     real_players = {k: v for k, v in players.items() if v["subType"] not in ("LimitBreak", "Unknown")}
     run = stratpos.Run(fetch_all_events(api, code, fight), real_players, npcs, fight["startTime"])
     checks = stratpos.check_run(tm, run)
+    for sn in snaps:
+        sn["expected"] = stratpos.expected_at(tm, run, sn["t"])
     rows = []
     for r in checks:
         mech = f"{abil.get(r['cp']['ability'], r['cp']['name'])}#{r['cp']['occurrence']}"
@@ -346,7 +349,7 @@ def analyze(api, code, fight_sel, cfg):
         strat = None
         if strat_tm and strat_tm.get("encounterID") == f["encounterID"]:
             print("      野良主流の立ち位置と比較中…")
-            strat = check_strat(api, code, f, strat_tm, players, npcs, abil, phase_at)
+            strat = check_strat(api, code, f, strat_tm, players, npcs, abil, phase_at, snaps)
 
         debuff_rows = []
         for e in sorted(debuffs, key=lambda e: e["timestamp"]):
@@ -425,7 +428,7 @@ def build_snapshots(api, code, fight, rows, players, npcs):
         else:
             baiter = None
         snaps.append({
-            "time": mmss(t - fight["startTime"]), "ability": kname, "dead": dead,
+            "t": t, "time": mmss(t - fight["startTime"]), "ability": kname, "dead": dead,
             "pos": dict(pos),
             "players": [pid for pid in players if pid in pos],
             "enemies": enemies,
@@ -574,7 +577,9 @@ def render_snapshot(snap, players):
     if not shown:
         return "<div class='sub'>座標データがありません</div>"
     cx, cy = 100.0, 100.0  # 絶・零式のフィールド中心
-    half = max([20.0] + [max(abs(last[a][1] - cx), abs(last[a][2] - cy)) + 3 for a in shown])
+    exp = snap.get("expected") or {}   # 野良主流の担当位置（クリアログの平均）
+    half = max([20.0] + [max(abs(last[a][1] - cx), abs(last[a][2] - cy)) + 3 for a in shown]
+               + [max(abs(x - cx), abs(y - cy)) + 3 for x, y in exp.values()])
     W = 460
     k = W / (2 * half)
     X = lambda x: (x - cx + half) * k
@@ -591,6 +596,9 @@ def render_snapshot(snap, players):
         col, sz = ("#b48cf2", 14) if is_boss else ("#7fd4f0", 10)
         g.append(f"<rect x='{X(x) - sz / 2:.1f}' y='{Y(y) - sz / 2:.1f}' width='{sz}' height='{sz}' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='{col}'><title>{esc(name)}</title></rect>")
+    for pid, (ex, ey) in exp.items():
+        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='10' fill='none' stroke='#fff' stroke-width='1.5' "
+                 f"stroke-dasharray='3 3' opacity='.7'><title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
     bt = snap.get("baiter")
     if bt:
         # 発生源（鏡・砂時計など）→ 誘導者 → その延長（一番遠い死者まで）を1本の線で描く
@@ -624,6 +632,7 @@ def render_snapshot(snap, players):
               f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ "
               + ({"fan": "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ ",
                   "beam": "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ "}[bt["kind"]] if bt else "")
+              + ("点線の〇=野良主流の担当位置（クリアログの平均）／ " if exp else "")
               + "上が北。点にカーソルを合わせると名前と座標</div>")
     bt_txt = ""
     if bt:
@@ -768,12 +777,12 @@ def render_strat(st, players):
 
 
 def render_strat_map(r, players):
-    """立ち位置ずれの図：点=実際の位置、白い輪=クリアログでの担当位置（ずれた人だけ）"""
+    """立ち位置ずれの図：点=実際の位置、点線の〇=野良主流（クリアログ）での担当位置（全員分）"""
     flagged = {f["pid"]: f for f in r["flags"]}
     pts = dict(zip(r["pids"], r["pts"]))
     exp = dict(zip(r["pids"], r["expected"]))
     anc = [p for v in r["anchors"].values() for p in v]
-    allp = list(pts.values()) + [exp[p] for p in flagged] + anc
+    allp = list(pts.values()) + list(exp.values()) + anc
     cx, cy = 100.0, 100.0
     half = max([20.0] + [max(abs(x - cx), abs(y - cy)) + 3 for x, y in allp])
     W = 360
@@ -791,11 +800,13 @@ def render_strat_map(r, players):
     for x, y in anc:
         g.append(f"<rect x='{X(x) - 5:.1f}' y='{Y(y) - 5:.1f}' width='10' height='10' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='#7fd4f0' opacity='.8'/>")
+    for pid, (ex, ey) in exp.items():
+        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='10' fill='none' stroke='#fff' stroke-width='1.5' "
+                 f"stroke-dasharray='3 3' opacity='{1 if pid in flagged else .55}'>"
+                 f"<title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
     for pid in flagged:
         (x, y), (ex, ey) = pts[pid], exp[pid]
-        g.append(f"<line x1='{X(x):.1f}' y1='{Y(y):.1f}' x2='{X(ex):.1f}' y2='{Y(ey):.1f}' stroke='#f0c060' stroke-width='1.5'/>"
-                 f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='10' fill='none' stroke='#fff' stroke-width='2'>"
-                 f"<title>{esc(players[pid]['name'])} の担当位置（クリアログ）</title></circle>")
+        g.append(f"<line x1='{X(x):.1f}' y1='{Y(y):.1f}' x2='{X(ex):.1f}' y2='{Y(ey):.1f}' stroke='#f0c060' stroke-width='1.5'/>")
     for pid, (x, y) in pts.items():
         a = players[pid]
         job = JOBS.get(a["subType"], a["subType"])
@@ -807,7 +818,7 @@ def render_strat_map(r, players):
                  f"font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
     return (f"<div class='snap'><div><b>{esc(r['time'])} {esc(r['mech'])}</b>（型{r['type']}） ずれ：{names}</div>"
-            + "".join(g) + "<div class='sub'>● 実際の位置（黄色の輪=ずれた人）／ 白い輪=クリアログでの担当位置 ／ "
+            + "".join(g) + "<div class='sub'>● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（黄線でずれた人とつなぐ）／ "
             "◆ ギミックのオブジェクト ／ 上が北</div></div>")
 
 

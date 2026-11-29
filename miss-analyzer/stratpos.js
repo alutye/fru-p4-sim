@@ -228,19 +228,8 @@ const StratPos = (() => {
       seen.push(t);
       const anc = anchors(run, t);
       const roles = pids.map((p) => roleType(run.players.get(p).subType));
-      let best = null;
-      cp.templates.forEach((tp, ti) => {
-        const slots = tp.slots;
-        const fr = fit(pts, slots, anc, tp.anchors || {});
-        const sr = slots.map((_, j) => slotRole(tp, j));
-        const cost = fr.aligned.map((a, i) => slots.map((b, j) => tcost(a, b) + (sr[j] && sr[j] !== roles[i] ? ROLE_PEN : 0)));
-        const asg = hungarian(cost);
-        const tot = asg.reduce((s, j, i) => s + cost[i][j], 0);
-        if (!best || tot < best.tot) best = { tot, fr, asg, tp, ti, sr, slots };
-      });
-      const { tp, fr, asg, slots } = best;
-      const res = asg.map((j, i) => dist(fr.aligned[i], slots[j]));
-      const expected = untransform(asg.map((j) => slots[j]), ...fr.params);
+      const { best, res, expected } = match(cp, run, t, pts, pids);
+      const { tp, asg } = best;
       const flags = [];
       asg.forEach((j, i) => {
         const lim = Math.max(MIN_DEV, tp.p90[j] + SPREAD_K);
@@ -253,5 +242,43 @@ const StratPos = (() => {
     return out;
   }
 
-  return { makeRun, checkRun, ROLE_NAMES };
+  // チェックポイント cp の型に t 時点の立ち位置を重ね、各人を担当位置に割り当てる（stratpos.py の _match）
+  function match(cp, run, t, pts, pids) {
+    const anc = anchors(run, t);
+    const roles = pids.map((p) => roleType(run.players.get(p).subType));
+    let best = null;
+    cp.templates.forEach((tp, ti) => {
+      const slots = tp.slots;
+      const fr = fit(pts, slots, anc, tp.anchors || {});
+      const sr = slots.map((_, j) => slotRole(tp, j));
+      const cost = fr.aligned.map((a, i) => slots.map((b, j) => tcost(a, b) + (sr[j] && sr[j] !== roles[i] ? ROLE_PEN : 0)));
+      const asg = hungarian(cost);
+      const tot = asg.reduce((s, j, i) => s + cost[i][j], 0);
+      if (!best || tot < best.tot) best = { tot, fr, asg, tp, ti, sr, slots };
+    });
+    const { fr, asg, slots } = best;
+    const res = asg.map((j, i) => dist(fr.aligned[i], slots[j]));
+    const expected = untransform(asg.map((j) => slots[j]), ...fr.params);
+    return { best, res, expected };
+  }
+
+  const EXPECTED_NEAR_MS = 1500;  // 立ち位置図の時刻からこの範囲に学習済みのギミックがあれば担当位置を重ねる
+
+  // 時刻 t の立ち位置図に重ねる「野良主流の担当位置（クリアログの平均）」。Map(pid → [x, y]) か null
+  function expectedAt(templates, run, t) {
+    const occ = new Map(run.occ.map((o) => [`${o.a}:${o.k}`, o.t]));
+    let near = null;
+    for (const cp of templates.checkpoints) {
+      const tc = occ.get(`${cp.ability}:${cp.occurrence}`);
+      if (tc == null || Math.abs(tc - t) > EXPECTED_NEAR_MS) continue;
+      if (!near || Math.abs(tc - t) < near.d) near = { d: Math.abs(tc - t), cp, tc };
+    }
+    if (!near) return null;
+    const { pts, pids } = snapshot(run, near.tc);
+    if (pts.length < 3) return null;
+    const { expected } = match(near.cp, run, near.tc, pts, pids);
+    return new Map(pids.map((p, i) => [p, expected[i]]));
+  }
+
+  return { makeRun, checkRun, expectedAt, ROLE_NAMES };
 })();
