@@ -484,7 +484,7 @@ function renderSnapshot(snap, players) {
   const cx = 100, cy = 100;  // 絶・零式のフィールド中心
   const exp = snap.expected || new Map();  // 野良主流の担当位置（クリアログの平均）
   const half = Math.max(20, ...shown.map((k) => Math.max(Math.abs(last(k)[1] - cx), Math.abs(last(k)[2] - cy)) + 3),
-    ...[...exp.values()].map(([x, y]) => Math.max(Math.abs(x - cx), Math.abs(y - cy)) + 3));
+    ...[...exp.values()].map(([x, y, r]) => Math.max(Math.abs(x - cx), Math.abs(y - cy)) + r + 1));
   const W = 460, k = W / (2 * half);
   const X = (x) => ((x - cx + half) * k).toFixed(1), Y = (y) => ((y - cy + half) * k).toFixed(1);
   const g = [`<svg viewBox="0 0 ${W} ${W}" class="map" role="img" aria-label="${esc(snap.time)} ${esc(snap.ability)} 時点の立ち位置">`,
@@ -499,8 +499,8 @@ function renderSnapshot(snap, players) {
     g.push(`<rect x="${(+X(x) - sz / 2).toFixed(1)}" y="${(+Y(y) - sz / 2).toFixed(1)}" width="${sz}" height="${sz}" ` +
       `transform="rotate(45 ${X(x)} ${Y(y)})" fill="${col}"><title>${esc(e.name)}</title></rect>`);
   }
-  for (const [pid, [ex, ey]] of exp) {
-    g.push(`<circle cx="${X(ex)}" cy="${Y(ey)}" r="10" fill="none" stroke="#fff" stroke-width="1.5" stroke-dasharray="3 3" opacity=".7">` +
+  for (const [pid, [ex, ey, er]] of exp) {
+    g.push(`<circle cx="${X(ex)}" cy="${Y(ey)}" r="${(er * k).toFixed(1)}" fill="none" stroke="#fff" stroke-width="1.5" stroke-dasharray="3 3" opacity=".7">` +
       `<title>${esc(players.get(Number(pid)).name)} の担当位置（野良主流）</title></circle>`);
   }
   const bt = snap.baiter;
@@ -537,7 +537,7 @@ function renderSnapshot(snap, players) {
     `細線=直前${POS_TRAIL_MS / 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ ` +
     (bt ? (bt.kind === "fan" ? "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ "
       : "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ ") : "") +
-    (exp.size ? "点線の〇=野良主流の担当位置（クリアログの平均）／ " : "") +
+    (exp.size ? "点線の〇=野良主流の担当位置（クリアした人の9割が立っていた範囲）／ " : "") +
     "上が北。点に触れると名前と座標</p></div>";
 }
 
@@ -567,7 +567,7 @@ function renderStratMap(r, players) {
   const pts = new Map(r.pids.map((p, i) => [p, r.pts[i]]));
   const exp = new Map(r.pids.map((p, i) => [p, r.expected[i]]));
   const anc = Object.values(r.anchors).flat();
-  const allp = [...pts.values(), ...exp.values(), ...anc];
+  const allp = [...pts.values(), ...[...exp.values()].flatMap(([x, y, r]) => [[x + r, y + r], [x - r, y - r]]), ...anc];
   const cx = 100, cy = 100;
   const half = Math.max(20, ...allp.map(([x, y]) => Math.max(Math.abs(x - cx), Math.abs(y - cy)) + 3));
   const W = 360, k = W / (2 * half);
@@ -582,8 +582,8 @@ function renderStratMap(r, players) {
     g.push(`<rect x="${(+X(x) - 5).toFixed(1)}" y="${(+Y(y) - 5).toFixed(1)}" width="10" height="10" ` +
       `transform="rotate(45 ${X(x)} ${Y(y)})" fill="var(--mirror)" opacity=".8"/>`);
   }
-  for (const [pid, [ex, ey]] of exp) {
-    g.push(`<circle cx="${X(ex)}" cy="${Y(ey)}" r="10" fill="none" stroke="#fff" stroke-width="1.5" stroke-dasharray="3 3" ` +
+  for (const [pid, [ex, ey, er]] of exp) {
+    g.push(`<circle cx="${X(ex)}" cy="${Y(ey)}" r="${(er * k).toFixed(1)}" fill="none" stroke="#fff" stroke-width="1.5" stroke-dasharray="3 3" ` +
       `opacity="${flagged.has(pid) ? 1 : 0.55}"><title>${esc(players.get(pid).name)} の担当位置（野良主流）</title></circle>`);
   }
   for (const pid of flagged) {
@@ -600,7 +600,7 @@ function renderStratMap(r, players) {
   g.push("</svg>");
   const names = [...flagged].map((p) => esc(players.get(p).name)).join("、");
   return `<div class="snap"><div><b>${esc(r.time)} ${esc(r.mech)}</b>（型${r.type}） ずれ：${names}</div>${g.join("")}` +
-    `<p class="sub">● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（黄線でずれた人とつなぐ）／ ◆ ギミックのオブジェクト ／ 上が北</p></div>`;
+    `<p class="sub">● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（クリアした人の9割が立っていた範囲。黄線でずれた人とつなぐ）／ ◆ ギミックのオブジェクト ／ 上が北</p></div>`;
 }
 
 function render({ rep, players, pulls }, code) {

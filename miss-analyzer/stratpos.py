@@ -284,7 +284,7 @@ def slot_role(tp, j):
 
 def _match(cp, run, t, pts, pids):
     """チェックポイント cp の型（テンプレート）に t 時点の立ち位置を重ね、各人を担当位置に割り当てる。
-    戻り値: (best, 各人の担当位置からのずれ, 各人の担当位置の実座標)"""
+    戻り値: (best, 各人の担当位置からのずれ, 各人の担当位置 [(x, y, 範囲の半径)])"""
     anc = run.anchors(t)
     roles = [role_type(run.players[p]["subType"]) for p in pids]
     best = None
@@ -301,16 +301,19 @@ def _match(cp, run, t, pts, pids):
             best = {"tot": tot, "fr": fr, "asg": asg, "tp": tp, "ti": ti, "sr": sr, "slots": slots}
     fr, asg = best["fr"], best["asg"]
     res = [math.dist(fr["aligned"][i], best["slots"][j]) for i, j in enumerate(asg)]
-    expected = untransform([best["slots"][j] for j in asg], *fr["params"])
+    # 各人の担当位置（実座標）と、その担当位置でクリアの人の9割が立っていた範囲（半径）
+    xy = untransform([best["slots"][j] for j in asg], *fr["params"])
+    expected = [(x, y, max(RANGE_MIN, best["tp"]["p90"][j])) for (x, y), j in zip(xy, asg)]
     return best, res, expected
 
 
+RANGE_MIN = 0.8           # 図の点線の〇（クリアの人の9割が立っていた範囲）の最小半径（ヤルム）
 EXPECTED_NEAR_MS = 1500   # 立ち位置図の時刻からこの範囲に学習済みのギミックがあれば担当位置を重ねる
 
 
 def expected_at(templates, run, t):
     """時刻 t の立ち位置図に重ねる「野良主流の担当位置（クリアログの平均）」。
-    t の近くで当たった学習済みのギミックがあれば {pid: (x, y)} を返す（最初の死亡より後でもよい）。"""
+    t の近くで当たった学習済みのギミックがあれば {pid: (x, y, 範囲の半径)} を返す（最初の死亡より後でもよい）。"""
     occ = {(o["a"], o["k"]): o["t"] for o in run.occ}
     near = [(abs(occ[(cp["ability"], cp["occurrence"])] - t), cp) for cp in templates["checkpoints"]
             if (cp["ability"], cp["occurrence"]) in occ
@@ -328,7 +331,7 @@ def expected_at(templates, run, t):
 
 def check_run(templates, run):
     """プル1つをテンプレートと照合する。最初の死亡より後のチェックポイントは見ない。
-    戻り値: [{"cp", "t", "pids", "pts", "expected"(各人の担当位置・実座標), "flags": [...],
+    戻り値: [{"cp", "t", "pids", "pts", "expected"(各人の担当位置 (x, y, 範囲の半径)), "flags": [...],
              "group_flags": [...]（GROUP_MIN 人以上ずれていたときはこちらに入れ、flags は空）}]"""
     out = []
     occ = {(o["a"], o["k"]): o["t"] for o in run.occ}

@@ -579,7 +579,7 @@ def render_snapshot(snap, players):
     cx, cy = 100.0, 100.0  # 絶・零式のフィールド中心
     exp = snap.get("expected") or {}   # 野良主流の担当位置（クリアログの平均）
     half = max([20.0] + [max(abs(last[a][1] - cx), abs(last[a][2] - cy)) + 3 for a in shown]
-               + [max(abs(x - cx), abs(y - cy)) + 3 for x, y in exp.values()])
+               + [max(abs(x - cx), abs(y - cy)) + r + 1 for x, y, r in exp.values()])
     W = 460
     k = W / (2 * half)
     X = lambda x: (x - cx + half) * k
@@ -596,8 +596,8 @@ def render_snapshot(snap, players):
         col, sz = ("#b48cf2", 14) if is_boss else ("#7fd4f0", 10)
         g.append(f"<rect x='{X(x) - sz / 2:.1f}' y='{Y(y) - sz / 2:.1f}' width='{sz}' height='{sz}' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='{col}'><title>{esc(name)}</title></rect>")
-    for pid, (ex, ey) in exp.items():
-        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='10' fill='none' stroke='#fff' stroke-width='1.5' "
+    for pid, (ex, ey, er) in exp.items():
+        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='{er * k:.1f}' fill='none' stroke='#fff' stroke-width='1.5' "
                  f"stroke-dasharray='3 3' opacity='.7'><title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
     bt = snap.get("baiter")
     if bt:
@@ -632,7 +632,7 @@ def render_snapshot(snap, players):
               f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ "
               + ({"fan": "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ ",
                   "beam": "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ "}[bt["kind"]] if bt else "")
-              + ("点線の〇=野良主流の担当位置（クリアログの平均）／ " if exp else "")
+              + ("点線の〇=野良主流の担当位置（クリアした人の9割が立っていた範囲）／ " if exp else "")
               + "上が北。点にカーソルを合わせると名前と座標</div>")
     bt_txt = ""
     if bt:
@@ -782,7 +782,8 @@ def render_strat_map(r, players):
     pts = dict(zip(r["pids"], r["pts"]))
     exp = dict(zip(r["pids"], r["expected"]))
     anc = [p for v in r["anchors"].values() for p in v]
-    allp = list(pts.values()) + list(exp.values()) + anc
+    allp = list(pts.values()) + [(x + r, y + r) for x, y, r in exp.values()] \
+        + [(x - r, y - r) for x, y, r in exp.values()] + anc
     cx, cy = 100.0, 100.0
     half = max([20.0] + [max(abs(x - cx), abs(y - cy)) + 3 for x, y in allp])
     W = 360
@@ -800,12 +801,12 @@ def render_strat_map(r, players):
     for x, y in anc:
         g.append(f"<rect x='{X(x) - 5:.1f}' y='{Y(y) - 5:.1f}' width='10' height='10' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='#7fd4f0' opacity='.8'/>")
-    for pid, (ex, ey) in exp.items():
-        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='10' fill='none' stroke='#fff' stroke-width='1.5' "
+    for pid, (ex, ey, er) in exp.items():
+        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='{er * k:.1f}' fill='none' stroke='#fff' stroke-width='1.5' "
                  f"stroke-dasharray='3 3' opacity='{1 if pid in flagged else .55}'>"
                  f"<title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
     for pid in flagged:
-        (x, y), (ex, ey) = pts[pid], exp[pid]
+        (x, y), (ex, ey, _) = pts[pid], exp[pid]
         g.append(f"<line x1='{X(x):.1f}' y1='{Y(y):.1f}' x2='{X(ex):.1f}' y2='{Y(ey):.1f}' stroke='#f0c060' stroke-width='1.5'/>")
     for pid, (x, y) in pts.items():
         a = players[pid]
@@ -818,7 +819,8 @@ def render_strat_map(r, players):
                  f"font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
     return (f"<div class='snap'><div><b>{esc(r['time'])} {esc(r['mech'])}</b>（型{r['type']}） ずれ：{names}</div>"
-            + "".join(g) + "<div class='sub'>● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（黄線でずれた人とつなぐ）／ "
+            + "".join(g) + "<div class='sub'>● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（クリアした人の9割が立っていた範囲。"
+            "黄線でずれた人とつなぐ）／ "
             "◆ ギミックのオブジェクト ／ 上が北</div></div>")
 
 

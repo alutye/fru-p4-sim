@@ -258,10 +258,13 @@ const StratPos = (() => {
     });
     const { fr, asg, slots } = best;
     const res = asg.map((j, i) => dist(fr.aligned[i], slots[j]));
-    const expected = untransform(asg.map((j) => slots[j]), ...fr.params);
+    // 各人の担当位置（実座標）と、その担当位置でクリアの人の9割が立っていた範囲（半径）
+    const expected = untransform(asg.map((j) => slots[j]), ...fr.params)
+      .map(([x, y], i) => [x, y, Math.max(RANGE_MIN, best.tp.p90[asg[i]])]);
     return { best, res, expected };
   }
 
+  const RANGE_MIN = 0.8;  // 図の点線の〇（クリアの人の9割が立っていた範囲）の最小半径（ヤルム）
   const EXPECTED_NEAR_MS = 1500;  // 立ち位置図の時刻からこの範囲に学習済みのギミックがあれば担当位置を重ねる
 
   // 時刻 t の立ち位置図に重ねる「野良主流の担当位置（クリアログの平均）」。Map(pid → [x, y]) か null
