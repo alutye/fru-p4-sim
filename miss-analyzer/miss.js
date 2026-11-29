@@ -302,7 +302,7 @@ async function checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps = [])
   const run = StratPos.makeRun(events, real, npcs, f.startTime);
   // テンプレートとの比較に、ギミック別の判定（シンソイルセヴァー）を加えて時刻順に並べる
   // 立ち位置ずれは、死亡が発生したギミックだけを見る
-  const checks = [...StratPos.checkRun(tm, run, true), ...StratPos.fofCheck(events, run).filter((r) => StratPos.deathNear(run, r.t))]
+  const checks = [...StratPos.checkRun(tm, run, true), ...[...StratPos.fofCheck(events, run), ...StratPos.apocCheck(events, run)].filter((r) => StratPos.deathNear(run, r.t))]
     .sort((a, b) => a.t - b.t);
   for (const s of snaps) {
     const e = StratPos.expectedAt(tm, run, s.t);

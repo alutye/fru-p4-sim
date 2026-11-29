@@ -873,3 +873,115 @@ def fof_check(events, run):
                     "pids": pids, "pts": pts, "expected": [expected[p] for p in pids], "type": color,
                     "flags": flags, "group_flags": [], "anchors": {}, "mech_label": f"{FOF_NAME}（{t['n']}本目・{color}）"})
     return out
+
+
+# ---------------------------------------------------------------- ギミック別：アポカリプス（P3）
+# 6人にダークウォタガ（頭割り）がつく（同じ秒数の2人が3組）。8人は4人ずつ2つの組に分かれて頭割りを受ける。
+# クリアログで確かめた野良主流（りりド）の組分け：水の同じ秒数の2人、無職の2人は、それぞれ優先順位（FOF_PRIORITY）
+# が上の人が同じ組（優先側）に入る。ただし MT と ST、H1 と H2 が同じ秒数のときはどちらがどちらでもよい（29件すべて一致）
+APOC_WATER_ID = 1002461            # ディレイスペル：ダークウォタガ
+APOC_HIT_ID = 40271                # ダークウォタガ（頭割りの命中）
+APOC_NEAR_MS = 5000                # デバフの予定の時刻からこの時間以内の命中を、その頭割りとみなす
+APOC_EITHER = [{"MT", "ST"}, {"H1", "H2"}]
+APOC_BATCH_MS = 1000               # 6人に同時につく（この時間以内）
+APOC_NAME = "アポカリプス"
+
+
+def _two_groups(pts):
+    """座標を2つの組に分ける（一番離れた2人から始める 2-means）。戻り値: 各点の組（0/1）と組の中心"""
+    n = len(pts)
+    a, b, far = 0, 1, -1.0
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = math.dist(pts[i], pts[j])
+            if d > far:
+                a, b, far = i, j, d
+    cen = [pts[a], pts[b]]
+    lab = [0] * n
+    for _ in range(10):
+        lab = [0 if math.dist(p, cen[0]) <= math.dist(p, cen[1]) else 1 for p in pts]
+        for g in (0, 1):
+            m = [p for p, l in zip(pts, lab) if l == g]
+            if m:
+                cen[g] = (sum(x for x, _ in m) / len(m), sum(y for _, y in m) / len(m))
+    return lab, cen
+
+
+def apoc_check(events, run):
+    """アポカリプスの頭割りの組分けを判定する。戻り値は check_run と同じ形のリスト（頭割りごと）"""
+    P = {p: a for p, a in run.players.items() if run.tracks.get(p)}
+    apps = [e for e in events if e.get("type") == "applydebuff" and e.get("abilityGameID") == APOC_WATER_ID
+            and e.get("targetID") in P and e.get("duration")]
+    batch = None
+    for i, e in enumerate(apps):
+        b = [x for x in apps[i:] if x["timestamp"] - e["timestamp"] <= APOC_BATCH_MS]
+        durs = Counter(x["duration"] for x in b)
+        if len(b) == 6 and len(durs) == 3 and all(v == 2 for v in durs.values()):
+            batch = b
+            break
+    if batch is None:
+        return []
+    roles = opening_roles(run, P)
+    if roles is None:
+        return []
+    t0 = batch[0]["timestamp"]
+    waters = sorted({x["duration"] for x in batch})
+    units = [(f"水（{round(d / 1000)}秒）", [x["targetID"] for x in batch if x["duration"] == d]) for d in waters]
+    wset = {x["targetID"] for x in batch}
+    non = [p for p in P if p not in wset and p in roles]
+    if len(non) == 2:
+        units.append(("無職", non))
+    out = []
+    hits = [o["t"] for o in run.occ if o["a"] == APOC_HIT_ID and o["t"] > t0]
+    for k, d in enumerate(waters):
+        # 立ち位置は、実際の命中の0.3秒前で見る（デバフの予定の時刻とは少しずれる）
+        near = [h for h in hits if abs(h - (t0 + d)) <= APOC_NEAR_MS]
+        if not near:
+            continue
+        t = min(near, key=lambda h: abs(h - (t0 + d))) - 300
+        pts, pids = run.snapshot(t)
+        if len(pts) < 6:
+            continue
+        lab, cen = _two_groups(pts)
+        cl = dict(zip(pids, lab))
+        # 優先側の組＝優先が上の人が多くいる組
+        votes = [0, 0]
+        for _, u in units:
+            rs = {roles.get(p) for p in u}
+            if len(u) != 2 or rs in APOC_EITHER or None in rs:
+                continue
+            hi, lo = sorted(u, key=lambda p: FOF_PRIORITY.index(roles[p]))
+            if hi in cl:
+                votes[cl[hi]] += 1
+            if lo in cl:
+                votes[1 - cl[lo]] += 1
+        if votes[0] == votes[1]:
+            continue
+        hc = 0 if votes[0] > votes[1] else 1
+        flags, exp = [], {p: cl[p] for p in pids}
+        for label, u in units:
+            if len(u) != 2:
+                continue
+            ra, rb = (roles.get(p) for p in u)
+            if {ra, rb} in APOC_EITHER:
+                if all(p in cl for p in u) and cl[u[0]] == cl[u[1]]:
+                    for p in u:
+                        flags.append({"pid": p, "kind": "apoc", "dev": 0.0,
+                                      "msg": f"{label}の{ra}・{rb}が同じ組にいた（どちらか一方は反対の組のはず）"})
+                continue
+            hi, lo = sorted(u, key=lambda p: FOF_PRIORITY.index(roles[p]))
+            for p, want in ((hi, hc), (lo, 1 - hc)):
+                if p not in cl:
+                    continue
+                exp[p] = want
+                if cl[p] != want:
+                    partner = lo if p == hi else hi
+                    side = "優先側" if want == hc else "非優先側"
+                    msg = (f"{label}（優先 {roles[p]}）は{roles[partner]}と別の{side}の組のはずが、同じ組にいた"
+                           if cl.get(partner) == cl[p] else f"{label}（優先 {roles[p]}）は{side}の組のはずが反対の組にいた")
+                    flags.append({"pid": p, "kind": "apoc", "dev": math.dist(dict(zip(pids, pts))[p], cen[want]), "msg": msg})
+        out.append({"cp": {"name": APOC_NAME, "occurrence": k + 1, "ability": None}, "t": t,
+                    "pids": pids, "pts": pts, "expected": [(cen[exp[p]][0], cen[exp[p]][1], 2.0) for p in pids],
+                    "type": "頭割り", "flags": flags, "group_flags": [], "anchors": {},
+                    "mech_label": f"{APOC_NAME}（{k + 1}回目の頭割り）"})
+    return out

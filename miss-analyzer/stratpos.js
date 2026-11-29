@@ -557,5 +557,98 @@ const StratPos = (() => {
     return out;
   }
 
-  return { makeRun, checkRun, expectedAt, fofCheck, deathNear, ROLE_NAMES };
+  // ---------------------------------------------------------------- ギミック別：アポカリプス（P3）（stratpos.py の apoc_check）
+  // 水の同じ秒数の2人、無職の2人は、それぞれ優先順位が上の人が同じ組（優先側）に入る。MT と ST、H1 と H2 はどちらでもよい
+  const APOC_WATER_ID = 1002461, APOC_HIT_ID = 40271, APOC_NEAR_MS = 5000, APOC_BATCH_MS = 1000, APOC_NAME = "アポカリプス";
+  const APOC_EITHER = [["MT", "ST"], ["H1", "H2"]];
+  const isEither = (a, b) => APOC_EITHER.some(([x, y]) => (a === x && b === y) || (a === y && b === x));
+
+  function twoGroups(pts) {
+    const n = pts.length;
+    let a = 0, b = 1, far = -1;
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const d = dist(pts[i], pts[j]); if (d > far) { a = i; b = j; far = d; } }
+    const cen = [pts[a], pts[b]];
+    let lab = new Array(n).fill(0);
+    for (let it = 0; it < 10; it++) {
+      lab = pts.map((p) => (dist(p, cen[0]) <= dist(p, cen[1]) ? 0 : 1));
+      for (const g of [0, 1]) {
+        const m = pts.filter((_, i) => lab[i] === g);
+        if (m.length) cen[g] = [m.reduce((s, p) => s + p[0], 0) / m.length, m.reduce((s, p) => s + p[1], 0) / m.length];
+      }
+    }
+    return { lab, cen };
+  }
+
+  function apocCheck(events, run) {
+    const P = new Map([...run.players].filter(([p]) => (run.tracks.get(p) || []).length));
+    const apps = events.filter((e) => e.type === "applydebuff" && e.abilityGameID === APOC_WATER_ID && P.has(e.targetID) && e.duration);
+    let batch = null;
+    for (let i = 0; i < apps.length; i++) {
+      const b = apps.slice(i).filter((x) => x.timestamp - apps[i].timestamp <= APOC_BATCH_MS);
+      const durs = new Map();
+      for (const x of b) durs.set(x.duration, (durs.get(x.duration) || 0) + 1);
+      if (b.length === 6 && durs.size === 3 && [...durs.values()].every((v) => v === 2)) { batch = b; break; }
+    }
+    if (!batch) return [];
+    const roles = openingRoles(run, P);
+    if (!roles) return [];
+    const t0 = batch[0].timestamp;
+    const waters = [...new Set(batch.map((x) => x.duration))].sort((a, b) => a - b);
+    const units = waters.map((d) => [`水（${pyRound(d / 1000)}秒）`, batch.filter((x) => x.duration === d).map((x) => x.targetID)]);
+    const wset = new Set(batch.map((x) => x.targetID));
+    const non = [...P.keys()].filter((p) => !wset.has(p) && roles.has(p));
+    if (non.length === 2) units.push(["無職", non]);
+    const prio = (p) => FOF_PRIORITY.indexOf(roles.get(p));
+    const hits = run.occ.filter((o) => o.a === APOC_HIT_ID && o.t > t0).map((o) => o.t);
+    const out = [];
+    waters.forEach((d, k) => {
+      const near = hits.filter((h) => Math.abs(h - (t0 + d)) <= APOC_NEAR_MS);
+      if (!near.length) return;
+      const t = near.reduce((a, h) => (Math.abs(h - (t0 + d)) < Math.abs(a - (t0 + d)) ? h : a)) - 300;
+      const { pts, pids } = snapshot(run, t);
+      if (pts.length < 6) return;
+      const { lab, cen } = twoGroups(pts);
+      const cl = new Map(pids.map((p, i) => [p, lab[i]]));
+      const votes = [0, 0];
+      for (const [, u] of units) {
+        const rs = u.map((p) => roles.get(p));
+        if (u.length !== 2 || rs.includes(undefined) || isEither(rs[0], rs[1])) continue;
+        const [hi, lo] = [...u].sort((a, b) => prio(a) - prio(b));
+        if (cl.has(hi)) votes[cl.get(hi)] += 1;
+        if (cl.has(lo)) votes[1 - cl.get(lo)] += 1;
+      }
+      if (votes[0] === votes[1]) return;
+      const hc = votes[0] > votes[1] ? 0 : 1;
+      const flags = [], exp = new Map(pids.map((p) => [p, cl.get(p)]));
+      const pos = new Map(pids.map((p, i) => [p, pts[i]]));
+      for (const [label, u] of units) {
+        if (u.length !== 2) continue;
+        const [ra, rb] = u.map((p) => roles.get(p));
+        if (isEither(ra, rb)) {
+          if (u.every((p) => cl.has(p)) && cl.get(u[0]) === cl.get(u[1])) {
+            for (const p of u) flags.push({ pid: p, kind: "apoc", dev: 0, msg: `${label}の${ra}・${rb}が同じ組にいた（どちらか一方は反対の組のはず）` });
+          }
+          continue;
+        }
+        const [hi, lo] = [...u].sort((a, b) => prio(a) - prio(b));
+        for (const [p, want] of [[hi, hc], [lo, 1 - hc]]) {
+          if (!cl.has(p)) continue;
+          exp.set(p, want);
+          if (cl.get(p) !== want) {
+            const partner = p === hi ? lo : hi, side = want === hc ? "優先側" : "非優先側";
+            const msg = cl.get(partner) === cl.get(p)
+              ? `${label}（優先 ${roles.get(p)}）は${roles.get(partner)}と別の${side}の組のはずが、同じ組にいた`
+              : `${label}（優先 ${roles.get(p)}）は${side}の組のはずが反対の組にいた`;
+            flags.push({ pid: p, kind: "apoc", dev: dist(pos.get(p), cen[want]), msg });
+          }
+        }
+      }
+      out.push({ cp: { name: APOC_NAME, occurrence: k + 1, ability: null }, t, pids, pts,
+        expected: pids.map((p) => [cen[exp.get(p)][0], cen[exp.get(p)][1], 2.0]), type: "頭割り",
+        flags, groupFlags: [], anchors: {}, mechLabel: `${APOC_NAME}（${k + 1}回目の頭割り）` });
+    });
+    return out;
+  }
+
+  return { makeRun, checkRun, expectedAt, fofCheck, apocCheck, deathNear, ROLE_NAMES };
 })();
