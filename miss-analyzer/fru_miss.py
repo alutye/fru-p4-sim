@@ -265,7 +265,8 @@ def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
                          "dev": fl["dev"], "lim": fl.get("lim"), "slot_role": fl.get("slot_role"), "msg": fl.get("msg"),
                          "type": r["type"]})
     groups = [{"time": r["time"], "phase": phase_at(fight, r["t"]), "mech": r["mech"], "n": len(r["group_flags"]),
-               "role": sum(f["kind"] == "role" for f in r["group_flags"])} for r in checks if r["group_flags"]]
+               "role": sum(f["kind"] == "role" for f in r["group_flags"]),
+               "debuff": sum(f["kind"] == "debuff" for f in r["group_flags"])} for r in checks if r["group_flags"]]
     return {"checked": len(checks), "rows": rows, "groups": groups,
             "snaps": [r for r in checks if r["flags"]][:STRAT_MAP_MAX]}
 
@@ -772,7 +773,8 @@ def render_strat(st, players):
     h = [f"<h3 class='st'>野良主流との比較</h3><div class='sub'>最初の死亡までの {st['checked']} か所のギミックで、"
          "クリアログの担当位置と比べました。</div>"]
     for g in st.get("groups", []):
-        why = "担当（タンク・ヒーラー／DPS）の配置が逆" if g["role"] >= g["n"] / 2 else "全体の位置が大きく違う"
+        why = ("担当（タンク・ヒーラー／DPS）の配置が逆" if g["role"] >= g["n"] / 2 else
+               "デバフごとの担当の配置が違う" if g.get("debuff", 0) >= g["n"] / 2 else "全体の位置が大きく違う")
         h.append(f"<div class='sub'><span class='tag'>全体</span> {g['time']} {esc(g['mech'])}：{g['n']}人がクリアログと違う位置"
                  f"（{why}。方式の違いか全体の崩れの可能性があるため、個人のずれには数えていません）</div>")
     if not st["rows"]:

@@ -48,6 +48,27 @@ SAME_MOMENT_MS = 1000      # これ以内に当たった別の技のチェック
 GROUP_MIN = 4              # 1か所でこの人数以上ずれていたら個人のミスではなく
                            # 「パーティ全体の配置が違う」（方式の違い・全体の崩れ）として扱う
 
+# デバフで担当位置が決まるギミック：その瞬間についていたギミックのデバフを担当位置ごとに学習し、
+# 普段そのデバフの人が立つ位置に、別のデバフの人がいたら「デバフ違い」とする
+SIG_DEBUFFS = {
+    1004157, 1004158, 1004159,                     # P2 光の暴走：無尽光の鎖・無尽光の呪縛・重光の兆し
+    1002454, 1002455, 1002456, 1002458, 1002459,   # P3 時間圧縮・アポカリプス：ダークホーリー・ダークファイガ・
+    1002460, 1002461, 1002462, 1002464,            #   シャドウアイ・99A・99B・ダークエラプション・ダークウォタガ・
+    1002452,                                       #   ダークブリザガ・リターン（ディレイスペル／本体）
+    1002253, 1002255, 1004160, 1004161,            # P4 光と闇の竜詩：光の鎖・光の呪縛・巫女の戒め【光】【闇】
+    1003263, 1003264, 1004174, 1002463, 1004208,   # P4 時間結晶：聖竜の爪・聖竜の牙・クワイタス・ダークエアロガ・リターン
+}
+SIG_LEAD_MS = 500          # この時間前についていたデバフで見る（解決と同時に消えるデバフのため）
+SIG_MAJ = 0.9              # 担当位置のクリアの人のこの割合以上が持っていた（持っていなかった）デバフを条件にする
+SIG_MIN_N = 5              # デバフの条件を作るのに必要なクリア数
+SIG_PEN = 4.0              # デバフ違いの割り当てに足すコスト（ヤルム^2）
+
+
+def sig_key(e):
+    """デバフの種類：同じデバフでも長さ（秒）で処理が変わるので「gameID@秒」で分ける"""
+    dur = e.get("duration")
+    return f"{e['abilityGameID']}@{round(dur / 1000)}" if dur else str(e["abilityGameID"])
+
 TANKS = {"Paladin", "Warrior", "DarkKnight", "Gunbreaker"}
 HEALERS = {"WhiteMage", "Scholar", "Astrologian", "Sage"}
 ROLE_NAMES = {"T": "タンク", "H": "ヒーラー", "D": "DPS"}
@@ -69,6 +90,7 @@ class Run:
         self.occ = []                      # [{"a": gameID, "k": 何回目, "t": 最初のヒット時刻}]
         self.deaths = {}                   # pid -> 死亡時刻
         self.rotations = []                # [(x, y, 開始時刻, 終了時刻, +1/-1)]
+        self.debuffs = defaultdict(list)   # pid -> [[デバフの種類, つく時刻, 消える時刻]]（SIG_DEBUFFS のみ）
         last, cnt = {}, Counter()
         helper_casts = defaultdict(list)   # (id, instance, ability) -> [(ts, x, y, facing)]
         for e in events:
@@ -89,6 +111,16 @@ class Run:
                     self.ntracks[key].append((e["timestamp"], r["x"] / 100, r["y"] / 100))
             if e.get("type") == "death" and e.get("targetID") in players:
                 self.deaths.setdefault(e["targetID"], e["timestamp"])
+            if e.get("type") in ("applydebuff", "removedebuff") and e.get("abilityGameID") in SIG_DEBUFFS \
+                    and e.get("targetID") in players:
+                lst = self.debuffs[e["targetID"]]
+                if e["type"] == "applydebuff":
+                    lst.append([sig_key(e), e["timestamp"], math.inf, e["abilityGameID"]])
+                else:
+                    for d in reversed(lst):
+                        if d[3] == e["abilityGameID"] and d[2] == math.inf:
+                            d[2] = e["timestamp"]
+                            break
             if e.get("type") == "damage" and e.get("targetID") in players and e.get("sourceID") not in players:
                 a = e.get("abilityGameID")
                 if a is None or a >= 500000:   # DoT の合算など
@@ -121,6 +153,11 @@ class Run:
             if t0 - ROT_LEAD_MS <= t <= t1 and math.dist(p, (x, y)) <= ROT_NEAR:
                 return sign
         return 0
+
+    def debuffs_at(self, pid, t):
+        """t の少し前（SIG_LEAD_MS）についていたギミックのデバフ（種類の文字列の集合）"""
+        t -= SIG_LEAD_MS
+        return {d for d, t0, t1, _ in self.debuffs.get(pid, ()) if t0 <= t < t1}
 
     def first_death(self):
         return min(self.deaths.values(), default=math.inf)
@@ -338,23 +375,45 @@ def slot_role(tp, j):
     return r if k / n >= ROLE_MAJ else None
 
 
+def slot_sig(tp, j):
+    """担当位置 j のデバフの条件 (持っているはずのデバフ, 持っていないはずのデバフ)。
+    クリアで担当位置ごとに分かれていたデバフだけを使う（全員についていたものは除く）"""
+    sigs = tp.get("debuffs")
+    if not sigs or tp["n"] < SIG_MIN_N:
+        return set(), set()
+    n = tp["n"]
+    rate = lambda k, d: sigs[k].get(d, 0) / n
+    ids = {d for c in sigs for d in c}
+    have = {d for d in ids if rate(j, d) >= SIG_MAJ and any(rate(k, d) <= 1 - SIG_MAJ for k in range(len(sigs)))}
+    lack = {d for d in ids if rate(j, d) <= 1 - SIG_MAJ and any(rate(k, d) >= SIG_MAJ for k in range(len(sigs)))}
+    return have, lack
+
+
+def sig_ok(rule, own):
+    have, lack = rule
+    return have <= own and not (lack & own)
+
+
 def _match(cp, run, t, pts, pids):
     """チェックポイント cp の型（テンプレート）に t 時点の立ち位置を重ね、各人を担当位置に割り当てる。
     戻り値: (best, 各人の担当位置からのずれ, 各人の担当位置 [(x, y, 範囲の半径)])"""
     anc = run.anchors(t)
     roles = [role_type(run.players[p]["subType"]) for p in pids]
+    own = [run.debuffs_at(p, t) for p in pids]
     best = None
     for ti, tp in enumerate(cp["templates"]):
         slots = [tuple(s) for s in tp["slots"]]
         fr = fit(pts, slots, anc, _tanchors(tp))
         # ロールも考慮して割り当て直す（位置がほぼ同じなら、普段そのロールが立つ担当位置を優先）
         sr = [slot_role(tp, j) for j in range(len(slots))]
+        ss = [slot_sig(tp, j) for j in range(len(slots))]
         cost = [[min(math.dist(a, b), TRUNC) ** 2 + (ROLE_PEN if sr[j] and sr[j] != roles[i] else 0)
+                 + (0 if sig_ok(ss[j], own[i]) else SIG_PEN)
                  for j, b in enumerate(slots)] for i, a in enumerate(fr["aligned"])]
         asg = hungarian(cost)
         tot = sum(cost[i][j] for i, j in enumerate(asg))
         if best is None or tot < best["tot"]:
-            best = {"tot": tot, "fr": fr, "asg": asg, "tp": tp, "ti": ti, "sr": sr, "slots": slots}
+            best = {"tot": tot, "fr": fr, "asg": asg, "tp": tp, "ti": ti, "sr": sr, "ss": ss, "slots": slots, "own": own}
     fr, asg = best["fr"], best["asg"]
     res = [math.dist(fr["aligned"][i], best["slots"][j]) for i, j in enumerate(asg)]
     # 各人の担当位置（実座標）と、その担当位置でクリアの人の9割が立っていた範囲（半径）
@@ -454,6 +513,9 @@ def check_run(templates, run):
             lim = max(MIN_DEV, tp["p90"][j] + SPREAD_K)
             if res[i] > lim:
                 flags.append({"pid": pids[i], "kind": "pos", "dev": res[i], "lim": lim})
+            elif not sig_ok(best["ss"][j], best["own"][i]):
+                flags.append({"pid": pids[i], "kind": "debuff", "dev": res[i],
+                              "msg": sig_msg(cp, best["ss"][j], best["own"][i], best["ss"])})
             elif best["sr"][j] and best["sr"][j] != roles[i]:
                 flags.append({"pid": pids[i], "kind": "role", "slot_role": best["sr"][j], "dev": res[i]})
         group = len(flags) >= GROUP_MIN
@@ -461,6 +523,21 @@ def check_run(templates, run):
                     "type": best["ti"] + 1, "flags": [] if group else flags,
                     "group_flags": flags if group else [], "anchors": anc})
     return out
+
+
+def sig_msg(cp, rule, own, rules):
+    names = cp.get("debuff_names", {})
+
+    def nm(ds):
+        # 名前の無いデバフ（Unknown_…）は、ほかに名前のあるデバフがあれば出さない
+        ds = sorted(ds)
+        named = [d for d in ds if not str(names.get(d, "")).startswith("Unknown")]
+        return "・".join(f"「{names.get(d, d)}」" for d in (named or ds))
+
+    have, lack = rule
+    want = f"{nm(have)}の人" if have else f"{nm(lack & own)}がない人"
+    mine = own & {d for h, l in rules for d in h | l}   # 担当位置の違いに関係するデバフだけ出す
+    return f"普段は{want}が立つ位置にいた（本人のデバフ：{nm(mine) if mine else 'なし'}）"
 
 
 # ---------------------------------------------------------------- 学習
@@ -517,11 +594,14 @@ def _build_template(members, D, samples):
         kinds = {k: [avg(a, v[j]) for j, a in enumerate(aacc[k])] for k, v in kinds.items()}
     spread = [[] for _ in tmpl]
     roles = [Counter() for _ in tmpl]
+    sigs = [Counter() for _ in tmpl]
     for i in members:
         fr = fit(samples[i]["pts"], tmpl, samples[i]["anc"], kinds)
         for oi, tj in enumerate(fr["assign"]):
             spread[tj].append(fr["res"][oi])
             roles[tj][samples[i]["roles"][oi]] += 1
+            for d in samples[i]["debuffs"][oi]:
+                sigs[tj][d] += 1
     r2 = lambda v: round(v, 2)
     return {
         "n": len(members),
@@ -530,6 +610,7 @@ def _build_template(members, D, samples):
         "p90": [r2(sorted(s)[int(0.9 * (len(s) - 1))]) if s else 99 for s in spread],
         "anchors": {str(k): [[r2(x), r2(y)] for x, y in v] for k, v in kinds.items()},
         "roles": [dict(c) for c in roles],
+        **({"debuffs": [dict(c) for c in sigs]} if any(sigs) else {}),
     }
 
 
@@ -542,7 +623,8 @@ def learn_checkpoint(key, hits, runs, names):
         pts, pids = r.snapshot(t)
         if len(pts) == 8:
             samples.append({"pts": pts, "anc": r.anchors(t),
-                            "roles": [role_type(r.players[p]["subType"]) for p in pids]})
+                            "roles": [role_type(r.players[p]["subType"]) for p in pids],
+                            "debuffs": [sorted(r.debuffs_at(p, t)) for p in pids]})
     name = names.get(a, str(a))
     if len(samples) < MIN_SUPPORT:
         return None, f"{name}#{k}: クリアのデータ不足"
@@ -557,6 +639,12 @@ def learn_checkpoint(key, hits, runs, names):
     if not tight:
         return None, log
     cp = {"ability": a, "occurrence": k, "name": name, "time": round(rel, 1), "templates": tight}
+    ds = {d for tp in tight for c in tp.get("debuffs", []) for d in c}
+    if ds:
+        base = lambda d: int(d.split("@")[0])
+        multi = Counter(base(d) for d in ds)
+        cp["debuff_names"] = {d: names.get(base(d), d) + (f"（{d.split('@')[1]}秒）" if multi[base(d)] > 1 and "@" in d else "")
+                              for d in sorted(ds)}
     if rot_bait:
         cp["rot_bait"] = rot_bait
     return cp, log + rot_log

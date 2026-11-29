@@ -301,7 +301,8 @@ async function checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps = [])
     }
   }
   const groups = checks.filter((r) => r.groupFlags.length).map((r) => ({ time: r.time, phase: phaseAt(f, r.t), mech: r.mech,
-    n: r.groupFlags.length, role: r.groupFlags.filter((x) => x.kind === "role").length }));
+    n: r.groupFlags.length, role: r.groupFlags.filter((x) => x.kind === "role").length,
+    debuff: r.groupFlags.filter((x) => x.kind === "debuff").length }));
   return { checked: checks.length, rows, groups, snaps: checks.filter((r) => r.flags.length).slice(0, STRAT_MAP_MAX) };
 }
 
@@ -629,7 +630,8 @@ function renderSnapshot(snap, players) {
 function renderStrat(st, players) {
   const h = [`<h4>野良主流との比較</h4><p class="sub">最初の死亡までの ${st.checked} か所のギミックで、クリアログの担当位置と比べました。</p>`];
   for (const g of st.groups) {
-    const why = g.role >= g.n / 2 ? "担当（タンク・ヒーラー／DPS）の配置が逆" : "全体の位置が大きく違う";
+    const why = g.role >= g.n / 2 ? "担当（タンク・ヒーラー／DPS）の配置が逆"
+      : g.debuff >= g.n / 2 ? "デバフごとの担当の配置が違う" : "全体の位置が大きく違う";
     h.push(`<p class="sub"><span class="tag">全体</span> ${g.time} ${esc(g.mech)}：${g.n}人がクリアログと違う位置` +
       `（${why}。方式の違いか全体の崩れの可能性があるため、個人のずれには数えていません）</p>`);
   }

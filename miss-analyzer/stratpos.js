@@ -20,6 +20,18 @@ const StratPos = (() => {
   const ROLE_PEN = 4.0;
   const SAME_MOMENT_MS = 1000;  // これ以内に当たった別の技のチェックポイントは同じ立ち位置なので1つだけ見る
   const GROUP_MIN = 4;   // 1か所でこの人数以上ずれていたら「パーティ全体の配置が違う」として個人に数えない
+  // デバフで担当位置が決まるギミック（stratpos.py の SIG_DEBUFFS と同じ）
+  const SIG_DEBUFFS = new Set([
+    1004157, 1004158, 1004159,                     // P2 光の暴走
+    1002454, 1002455, 1002456, 1002458, 1002459, 1002460, 1002461, 1002462, 1002464, 1002452,  // P3
+    1002253, 1002255, 1004160, 1004161,            // P4 光と闇の竜詩
+    1003263, 1003264, 1004174, 1002463, 1004208,   // P4 時間結晶
+  ]);
+  const SIG_LEAD_MS = 500, SIG_MAJ = 0.9, SIG_MIN_N = 5, SIG_PEN = 4.0;
+  // デバフの種類：同じデバフでも長さ（秒）で処理が変わるので「gameID@秒」で分ける（stratpos.py の sig_key）
+  const sigKey = (e) => (e.duration ? `${e.abilityGameID}@${pyRound(e.duration / 1000)}` : String(e.abilityGameID));
+  // Python の round（偶数への丸め）と同じ
+  const pyRound = (x) => { const f = Math.floor(x), d = x - f; return d > 0.5 ? f + 1 : d < 0.5 ? f : (f % 2 === 0 ? f : f + 1); };
   const CENTER = [100, 100];
   const TANKS = new Set(["Paladin", "Warrior", "DarkKnight", "Gunbreaker"]);
   const HEALERS = new Set(["WhiteMage", "Scholar", "Astrologian", "Sage"]);
@@ -29,7 +41,7 @@ const StratPos = (() => {
 
   // ---------------------------------------------------------------- イベントから座標などを取り出す
   function makeRun(events, players, npcs, start) {
-    const tracks = new Map(), ntracks = new Map(), occ = [], deaths = new Map();
+    const tracks = new Map(), ntracks = new Map(), occ = [], deaths = new Map(), debuffs = new Map();
     const last = new Map(), cnt = new Map();
     const push = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
     const helperCasts = new Map();  // "id:instance:ability" -> [[ts, x, y, facing]]
@@ -47,6 +59,14 @@ const StratPos = (() => {
         }
       }
       if (e.type === "death" && players.has(e.targetID) && !deaths.has(e.targetID)) deaths.set(e.targetID, e.timestamp);
+      if ((e.type === "applydebuff" || e.type === "removedebuff") && SIG_DEBUFFS.has(e.abilityGameID) && players.has(e.targetID)) {
+        if (!debuffs.has(e.targetID)) debuffs.set(e.targetID, []);
+        const lst = debuffs.get(e.targetID);
+        if (e.type === "applydebuff") lst.push([sigKey(e), e.timestamp, Infinity, e.abilityGameID]);
+        else {
+          for (let k = lst.length - 1; k >= 0; k--) if (lst[k][3] === e.abilityGameID && lst[k][2] === Infinity) { lst[k][2] = e.timestamp; break; }
+        }
+      }
       if (e.type === "damage" && players.has(e.targetID) && !players.has(e.sourceID)) {
         const a = e.abilityGameID;
         if (a == null || a >= 500000) continue;
@@ -74,7 +94,13 @@ const StratPos = (() => {
         if (c) run = [c];
       }
     }
-    return { players, tracks, ntracks, occ, deaths, start, rotations };
+    return { players, tracks, ntracks, occ, deaths, start, rotations, debuffs };
+  }
+
+  // t の少し前についていたギミックのデバフ（gameID の Set）
+  function debuffsAt(run, pid, t) {
+    t -= SIG_LEAD_MS;
+    return new Set((run.debuffs.get(pid) || []).filter(([, t0, t1]) => t0 <= t && t < t1).map(([d]) => d));
   }
 
   function posAt(tr, t) {
@@ -273,6 +299,33 @@ const StratPos = (() => {
     return k / n >= ROLE_MAJ ? r : null;
   }
 
+  // 担当位置 j のデバフの条件 [持っているはずのデバフ, 持っていないはずのデバフ]（stratpos.py の slot_sig）
+  function slotSig(tp, j) {
+    const sigs = tp.debuffs;
+    if (!sigs || tp.n < SIG_MIN_N) return [new Set(), new Set()];
+    const n = tp.n, rate = (k, d) => (sigs[k][d] || 0) / n;
+    const ids = new Set(sigs.flatMap((c) => Object.keys(c)));
+    const have = new Set(), lack = new Set();
+    for (const d of ids) {
+      if (rate(j, d) >= SIG_MAJ && sigs.some((_, k) => rate(k, d) <= 1 - SIG_MAJ)) have.add(d);
+      if (rate(j, d) <= 1 - SIG_MAJ && sigs.some((_, k) => rate(k, d) >= SIG_MAJ)) lack.add(d);
+    }
+    return [have, lack];
+  }
+  const sigOk = ([have, lack], own) => [...have].every((d) => own.has(d)) && ![...lack].some((d) => own.has(d));
+  function sigMsg(cp, [have, lack], own, rules) {
+    const names = cp.debuff_names || {};
+    const nm = (ds) => {
+      ds = [...ds].sort();
+      const named = ds.filter((d) => !String(names[d] || "").startsWith("Unknown"));
+      return (named.length ? named : ds).map((d) => `「${names[d] ?? d}」`).join("・");
+    };
+    const want = have.size ? `${nm(have)}の人` : `${nm([...lack].filter((d) => own.has(d)))}がない人`;
+    const rel = new Set(rules.flatMap(([h, l]) => [...h, ...l]));  // 担当位置の違いに関係するデバフだけ出す
+    const mine = [...own].filter((d) => rel.has(d));
+    return `普段は${want}が立つ位置にいた（本人のデバフ：${mine.length ? nm(mine) : "なし"}）`;
+  }
+
   // 専用の判定（fofCheck など）で見るので、テンプレートとの比較からは外す技（stratpos.py の TEMPLATE_SKIP_IDS）
   const TEMPLATE_SKIP_IDS = new Set([40156, 40142, 40143]);
 
@@ -304,6 +357,7 @@ const StratPos = (() => {
         }
         const lim = Math.max(MIN_DEV, tp.p90[j] + SPREAD_K);
         if (res[i] > lim) flags.push({ pid: pids[i], kind: "pos", dev: res[i], lim });
+        else if (!sigOk(best.ss[j], best.own[i])) flags.push({ pid: pids[i], kind: "debuff", dev: res[i], msg: sigMsg(cp, best.ss[j], best.own[i], best.ss) });
         else if (best.sr[j] && best.sr[j] !== roles[i]) flags.push({ pid: pids[i], kind: "role", slotRole: best.sr[j], dev: res[i] });
       });
       const group = flags.length >= GROUP_MIN;
@@ -316,15 +370,18 @@ const StratPos = (() => {
   function match(cp, run, t, pts, pids) {
     const anc = anchors(run, t);
     const roles = pids.map((p) => roleType(run.players.get(p).subType));
+    const own = pids.map((p) => debuffsAt(run, p, t));
     let best = null;
     cp.templates.forEach((tp, ti) => {
       const slots = tp.slots;
       const fr = fit(pts, slots, anc, tp.anchors || {});
       const sr = slots.map((_, j) => slotRole(tp, j));
-      const cost = fr.aligned.map((a, i) => slots.map((b, j) => tcost(a, b) + (sr[j] && sr[j] !== roles[i] ? ROLE_PEN : 0)));
+      const ss = slots.map((_, j) => slotSig(tp, j));
+      const cost = fr.aligned.map((a, i) => slots.map((b, j) => tcost(a, b) + (sr[j] && sr[j] !== roles[i] ? ROLE_PEN : 0)
+        + (sigOk(ss[j], own[i]) ? 0 : SIG_PEN)));
       const asg = hungarian(cost);
       const tot = asg.reduce((s, j, i) => s + cost[i][j], 0);
-      if (!best || tot < best.tot) best = { tot, fr, asg, tp, ti, sr, slots };
+      if (!best || tot < best.tot) best = { tot, fr, asg, tp, ti, sr, ss, slots, own };
     });
     const { fr, asg, slots } = best;
     const res = asg.map((j, i) => dist(fr.aligned[i], slots[j]));
