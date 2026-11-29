@@ -283,19 +283,21 @@ async function loadStrat() {
 // snaps（死亡の瞬間の立ち位置図）には、近くに学習済みのギミックがあれば担当位置（expected）を付ける
 async function checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps = []) {
   const real = new Map([...players].filter(([, a]) => a.subType !== "LimitBreak" && a.subType !== "Unknown"));
-  const run = StratPos.makeRun(await fetchAllEvents(code, f), real, npcs, f.startTime);
-  const checks = StratPos.checkRun(tm, run);
+  const events = await fetchAllEvents(code, f);
+  const run = StratPos.makeRun(events, real, npcs, f.startTime);
+  // テンプレートとの比較に、ギミック別の判定（シンソイルセヴァー）を加えて時刻順に並べる
+  const checks = [...StratPos.checkRun(tm, run), ...StratPos.fofCheck(events, run)].sort((a, b) => a.t - b.t);
   for (const s of snaps) {
     const e = StratPos.expectedAt(tm, run, s.t);
     s.expected = e ? new Map([...e].map(([p, v]) => [String(p), v])) : null;
   }
   const rows = [];
   for (const r of checks) {
-    r.mech = `${abil.get(r.cp.ability) || r.cp.name}#${r.cp.occurrence}`;
+    r.mech = r.mechLabel || `${abil.get(r.cp.ability) || r.cp.name}#${r.cp.occurrence}`;
     r.time = mmss(r.t - f.startTime);
     for (const fl of r.flags) {
       rows.push({ pid: fl.pid, name: players.get(fl.pid).name, time: r.time, phase: phaseAt(f, r.t), mech: r.mech,
-        kind: fl.kind, dev: fl.dev, lim: fl.lim, slotRole: fl.slotRole, type: r.type });
+        kind: fl.kind, dev: fl.dev, lim: fl.lim, slotRole: fl.slotRole, msg: fl.msg, type: r.type });
     }
   }
   const groups = checks.filter((r) => r.groupFlags.length).map((r) => ({ time: r.time, phase: phaseAt(f, r.t), mech: r.mech,
@@ -635,7 +637,8 @@ function renderStrat(st, players) {
   h.push(`<div class="scroll"><table><thead><tr><th>時間</th><th>フェーズ</th><th>ギミック</th><th>プレイヤー</th><th>内容</th></tr></thead><tbody>`);
   for (const r of st.rows) {
     const a = players.get(r.pid);
-    const what = r.kind === "pos" ? `担当位置から ${r.dev.toFixed(1)} ヤルム（クリアでは ${r.lim.toFixed(1)} 以内）`
+    const what = r.msg ? esc(r.msg)
+      : r.kind === "pos" ? `担当位置から ${r.dev.toFixed(1)} ヤルム（クリアでは ${r.lim.toFixed(1)} 以内）`
       : r.kind === "bait" ? `誘導位置（回転方向に合った側）から ${r.dev.toFixed(1)} ヤルム（クリアでは ${r.lim.toFixed(1)} 以内）`
       : `普段は${StratPos.ROLE_NAMES[r.slotRole]}が立つ位置にいた（担当違いの可能性）`;
     h.push(`<tr><td>${r.time}</td><td>${esc(r.phase)}</td><td>${esc(r.mech)}</td><td>${esc(a.name)}（${esc(job(a.subType))}）</td><td>${what}</td></tr>`);
@@ -684,7 +687,8 @@ function renderStratMap(r, players) {
   }
   g.push("</svg>");
   const names = [...flagged].map((p) => esc(players.get(p).name)).join("、");
-  return `<div class="snap"><div><b>${esc(r.time)} ${esc(r.mech)}</b>（型${r.type}） ずれ：${names}</div>${g.join("")}` +
+  const typeTxt = typeof r.type === "number" ? `（型${r.type}）` : "";
+  return `<div class="snap"><div><b>${esc(r.time)} ${esc(r.mech)}</b>${typeTxt} ずれ：${names}</div>${g.join("")}` +
     `<p class="sub">● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（クリアした人の中央値。黄線でずれた人とつなぐ）／ ◆ ギミックのオブジェクト ／ 上が北</p></div>`;
 }
 

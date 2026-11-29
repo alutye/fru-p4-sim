@@ -273,12 +273,16 @@ const StratPos = (() => {
     return k / n >= ROLE_MAJ ? r : null;
   }
 
+  // 専用の判定（fofCheck など）で見るので、テンプレートとの比較からは外す技（stratpos.py の TEMPLATE_SKIP_IDS）
+  const TEMPLATE_SKIP_IDS = new Set([40156, 40142, 40143]);
+
   function checkRun(templates, run) {
     const out = [];
     const occ = new Map(run.occ.map((o) => [`${o.a}:${o.k}`, o.t]));
     const fd = Math.min(Infinity, ...run.deaths.values());
     const seen = [];  // 比べた時刻（同じ瞬間の別の技で二重に数えないため）
     for (const cp of templates.checkpoints) {
+      if (TEMPLATE_SKIP_IDS.has(cp.ability)) continue;  // 専用の判定があるギミック
       const t = occ.get(`${cp.ability}:${cp.occurrence}`);
       if (t == null || t > fd || seen.some((s) => Math.abs(t - s) <= SAME_MOMENT_MS)) continue;
       const { pts, pids } = snapshot(run, t);
@@ -350,5 +354,137 @@ const StratPos = (() => {
     return new Map(pids.map((p, i) => [p, expected[i]]));
   }
 
-  return { makeRun, checkRun, expectedAt, ROLE_NAMES };
+  // ---------------------------------------------------------------- ギミック別：シンソイルセヴァー（P1）
+  // stratpos.py の fof_check と同じ判定（説明はそちらを参照）
+  const FOF_CAST_IDS = new Set([40137, 40140]), FOF_MARK_ID = 1001051;
+  const FOF_FIRE_IDS = new Set([40156]), FOF_BOLT_IDS = new Set([40142]), FOF_AUTO_IDS = new Set([40116]);
+  const FOF_PRIORITY = ["H1", "H2", "MT", "ST", "D1", "D2", "D3", "D4"];
+  const FOF_SAME_RANK = { MT: "T", ST: "T", D1: "D12", D2: "D12" };  // 推定ロールのときだけ使う
+  // 担当ロールは P1 開幕のサイクロニックブレイク1回目の散開の方角で決める（stratpos.py の OPENING_*）
+  const OPENING_KEY = "40145:1";
+  const OPENING_SLOTS = { MT: 0, D4: 45, H2: 90, D2: 135, ST: 180, D1: 225, H1: 270, D3: 315 };
+  const FOF_FIRE_R = 5.0, FOF_BOLT_DY = 2.1, FOF_BOLT_TOL = 2.5, FOF_SIDE_MARGIN = 1.0, FOF_INTERVAL_MS = 2500;
+  const FOF_NAME = "シンソイルセヴァー";
+  const PURE_HEALERS = new Set(["WhiteMage", "Astrologian"]);
+  const MELEE = new Set(["Monk", "Dragoon", "Ninja", "Samurai", "Reaper", "Viper"]);
+  const PHYS_RANGED = new Set(["Bard", "Machinist", "Dancer"]);
+  // 開幕の散開が使えないときの推定ロール
+  const role8 = (sub, pid, mt) => (TANKS.has(sub) ? (pid === mt ? "MT" : "ST") : HEALERS.has(sub) ? (PURE_HEALERS.has(sub) ? "H1" : "H2")
+    : MELEE.has(sub) ? "D1" : PHYS_RANGED.has(sub) ? "D3" : "D4");
+
+  // P1 開幕の散開の方角から担当ロールを決める。決められなければ null
+  function openingRoles(run, players) {
+    const o = run.occ.find((x) => `${x.a}:${x.k}` === OPENING_KEY);
+    if (!o) return null;
+    const { pts, pids } = snapshot(run, o.t - 300);
+    const pp = pts.map((pt, i) => [pt, pids[i]]).filter(([, p]) => players.has(p));
+    const names = Object.keys(OPENING_SLOTS);
+    if (pp.length !== names.length) return null;
+    const ang = ([x, y]) => ((Math.atan2(x - CENTER[0], -(y - CENTER[1])) * 180 / Math.PI) % 360 + 360) % 360;
+    const cost = pp.map(([pt]) => names.map((n) => Math.abs(((ang(pt) - OPENING_SLOTS[n] + 180) % 360 + 360) % 360 - 180)));
+    const asg = hungarian(cost);
+    return new Map(pp.map(([, p], i) => [p, names[asg[i]]]));
+  }
+
+  function fofCheck(events, run) {
+    const P = new Map([...run.players].filter(([p]) => (run.tracks.get(p) || []).length));
+    const stE = events.find((e) => e.type === "begincast" && FOF_CAST_IDS.has(e.abilityGameID));
+    if (!stE) return [];
+    const st = stE.timestamp;
+    const marks = events.filter((e) => e.type === "applydebuff" && e.abilityGameID === FOF_MARK_ID && P.has(e.targetID)
+      && st - 1000 <= e.timestamp && e.timestamp <= st + 15000).slice(0, 4);
+    const isRes = (id) => FOF_FIRE_IDS.has(id) || FOF_BOLT_IDS.has(id);
+    const casts = events.filter((e) => e.type === "cast" && isRes(e.abilityGameID) && st < e.timestamp && e.timestamp < st + 30000);
+    const tethers = [];
+    for (const c of casts) {
+      const i = Math.round((c.timestamp - casts[0].timestamp) / FOF_INTERVAL_MS);
+      if (i >= marks.length || tethers.some((t) => t.n === i + 1)) continue;
+      const hit = events.find((e) => e.type === "damage" && e.abilityGameID === c.abilityGameID && e.timestamp >= c.timestamp);
+      if (!hit) continue;
+      tethers.push({ n: i + 1, pid: marks[i].targetID, fire: FOF_FIRE_IDS.has(c.abilityGameID), t: hit.timestamp - 300, west: i % 2 === 0 });
+    }
+    if (!tethers.length) return [];
+    let roles = openingRoles(run, P), sameRank = {};
+    if (!roles) {  // 開幕の散開が使えないときは推定（MT/ST と D1/D2 は区別しない）
+      const autos = new Map();
+      for (const e of events) {
+        if (e.type === "damage" && FOF_AUTO_IDS.has(e.abilityGameID) && P.has(e.targetID) && e.timestamp < st) autos.set(e.targetID, (autos.get(e.targetID) || 0) + 1);
+      }
+      let mt = null;
+      for (const [p, n] of autos) if (mt === null || n > autos.get(mt)) mt = p;
+      roles = new Map([...P].map(([p, a]) => [p, role8(a.subType, p, mt)]));
+      sameRank = FOF_SAME_RANK;
+    }
+    const tpids = new Set(marks.map((m) => m.targetID));
+    const sideOf = new Map(marks.map((m, i) => [m.targetID, i % 2 === 0]));
+    let either = [];
+    if (marks.length === 4) {
+      const unt = [...P.keys()].filter((p) => !tpids.has(p)).sort((a, b) => FOF_PRIORITY.indexOf(roles.get(a)) - FOF_PRIORITY.indexOf(roles.get(b)));
+      unt.forEach((p, k) => sideOf.set(p, k < 2));
+      const rank = (p) => sameRank[roles.get(p)] || roles.get(p);
+      if (unt.length === 4 && rank(unt[1]) === rank(unt[2])) either = unt.filter((p) => rank(p) === rank(unt[1]));
+    }
+    const fd = Math.min(Infinity, ...run.deaths.values());
+    const out = [], reported = new Set();
+    const side = (w) => (w ? "西" : "東");
+    for (const t of tethers) {
+      if (t.t > fd) break;
+      const { pts, pids } = snapshot(run, t.t);
+      if (!pids.includes(t.pid)) continue;
+      const pos = new Map(pids.map((p, i) => [p, pts[i]]));
+      const [x0, y0] = pos.get(t.pid);
+      const color = t.fire ? "火" : "雷";
+      const expected = new Map([...pos].map(([p, [x, y]]) => [p, [x, y, RANGE_MIN]]));
+      const flags = [];
+      const wrongSide = new Set();  // 東西を間違えた人（組の中の立ち方は判定しない。二重に数えないため）
+      const flag = (p, key, msg, exp) => {
+        expected.set(p, [exp[0], exp[1], RANGE_MIN]);
+        if (!reported.has(`${p}:${key}`)) {
+          reported.add(`${p}:${key}`);
+          flags.push({ pid: p, kind: "fof", msg, dev: dist(pos.get(p), exp) });
+        }
+      };
+      const ei = either.filter((p) => pos.has(p) && Math.abs(pos.get(p)[0] - 100) > FOF_SIDE_MARGIN);
+      if (ei.length === 2 && (pos.get(ei[0])[0] < 100) === (pos.get(ei[1])[0] < 100)) {
+        const here = pos.get(ei[0])[0] < 100;
+        const names = ei.map((p) => roles.get(p)).join("・");
+        for (const p of ei) wrongSide.add(p);
+        for (const p of ei) flag(p, "side", `無色の${names}のどちらか一方は${side(!here)}で処理するはずが、2人とも${side(here)}にいた`, [200 - pos.get(p)[0], pos.get(p)[1]]);
+      }
+      for (const [p, [x, y]] of pos) {
+        if (!sideOf.has(p) || either.includes(p) || Math.abs(x - 100) <= FOF_SIDE_MARGIN) continue;
+        if ((x < 100) !== sideOf.get(p)) {
+          wrongSide.add(p);
+          const who = tpids.has(p) ? `線${marks.findIndex((m) => m.targetID === p) + 1}の人` : `無色（優先 ${roles.get(p)}）`;
+          flag(p, "side", `${who}は${side(sideOf.get(p))}で処理するはずが${side(!sideOf.get(p))}にいた`, [200 - x, y]);
+        }
+      }
+      const group = [...pos.keys()].filter((p) => p !== t.pid && !wrongSide.has(p) &&
+        (either.includes(p) ? (pos.get(p)[0] < 100) === t.west : sideOf.get(p) === t.west));
+      if (t.fire) {
+        for (const p of group) {
+          const d = dist(pos.get(p), [x0, y0]);
+          if (d > FOF_FIRE_R) flag(p, `fire${t.n}`, `火の線（${t.n}本目）の頭割りから${d.toFixed(1)}ヤルム離れていた`, [x0, y0]);
+        }
+      } else {
+        const spots = [[x0, y0 - FOF_BOLT_DY], [x0, y0 + FOF_BOLT_DY]];
+        const unt = group.filter((p) => !tpids.has(p));
+        if (unt.length === 2) {
+          const [a, b] = unt;
+          const c1 = dist(pos.get(a), spots[0]) + dist(pos.get(b), spots[1]);
+          const c2 = dist(pos.get(a), spots[1]) + dist(pos.get(b), spots[0]);
+          const pairs = c1 <= c2 ? [[a, spots[0]], [b, spots[1]]] : [[a, spots[1]], [b, spots[0]]];
+          for (const [p, sp] of pairs) {
+            const d = dist(pos.get(p), sp);
+            if (d > FOF_BOLT_TOL) flag(p, `bolt${t.n}`, `雷の線（${t.n}本目）の${sp[1] < y0 ? "北" : "南"}の位置から${d.toFixed(1)}ヤルムずれていた`, sp);
+          }
+        }
+      }
+      out.push({ cp: { name: FOF_NAME, occurrence: t.n, ability: null }, t: t.t, pids, pts, expected: pids.map((p) => expected.get(p)),
+        type: color, flags, groupFlags: [], anchors: {}, mechLabel: `${FOF_NAME}（${t.n}本目・${color}）` });
+    }
+    return out;
+  }
+
+  return { makeRun, checkRun, expectedAt, fofCheck, ROLE_NAMES };
 })();
