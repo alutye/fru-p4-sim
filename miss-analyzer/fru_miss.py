@@ -249,18 +249,20 @@ def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
     """野良主流のクリアログから作ったテンプレートと、このプルの立ち位置を比べる。
     snaps（死亡の瞬間の立ち位置図）には、近くに学習済みのギミックがあれば担当位置（"expected"）を付ける"""
     real_players = {k: v for k, v in players.items() if v["subType"] not in ("LimitBreak", "Unknown")}
-    run = stratpos.Run(fetch_all_events(api, code, fight), real_players, npcs, fight["startTime"])
-    checks = stratpos.check_run(tm, run)
+    events = fetch_all_events(api, code, fight)
+    run = stratpos.Run(events, real_players, npcs, fight["startTime"])
+    # テンプレートとの比較に、ギミック別の判定（シンソイルセヴァー）を加えて時刻順に並べる
+    checks = sorted(stratpos.check_run(tm, run) + stratpos.fof_check(events, run), key=lambda r: r["t"])
     for sn in snaps:
         sn["expected"] = stratpos.expected_at(tm, run, sn["t"])
     rows = []
     for r in checks:
-        mech = f"{abil.get(r['cp']['ability'], r['cp']['name'])}#{r['cp']['occurrence']}"
+        mech = r.get("mech_label") or f"{abil.get(r['cp']['ability'], r['cp']['name'])}#{r['cp']['occurrence']}"
         r["mech"], r["time"] = mech, mmss(r["t"] - fight["startTime"])
         for fl in r["flags"]:
             rows.append({"pid": fl["pid"], "name": players[fl["pid"]]["name"], "time": r["time"],
                          "phase": phase_at(fight, r["t"]), "mech": mech, "kind": fl["kind"],
-                         "dev": fl["dev"], "lim": fl.get("lim"), "slot_role": fl.get("slot_role"),
+                         "dev": fl["dev"], "lim": fl.get("lim"), "slot_role": fl.get("slot_role"), "msg": fl.get("msg"),
                          "type": r["type"]})
     groups = [{"time": r["time"], "phase": phase_at(fight, r["t"]), "mech": r["mech"], "n": len(r["group_flags"]),
                "role": sum(f["kind"] == "role" for f in r["group_flags"])} for r in checks if r["group_flags"]]
@@ -778,7 +780,8 @@ def render_strat(st, players):
         return "".join(h)
     h.append("<table><tr><th>時間</th><th>フェーズ</th><th>ギミック</th><th>プレイヤー</th><th>内容</th></tr>")
     for r in st["rows"]:
-        what = (f"担当位置から {r['dev']:.1f} ヤルム（クリアでは {r['lim']:.1f} 以内）" if r["kind"] == "pos" else
+        what = (esc(r["msg"]) if r.get("msg") else
+                f"担当位置から {r['dev']:.1f} ヤルム（クリアでは {r['lim']:.1f} 以内）" if r["kind"] == "pos" else
                 f"誘導位置（回転方向に合った側）から {r['dev']:.1f} ヤルム（クリアでは {r['lim']:.1f} 以内）"
                 if r["kind"] == "bait" else
                 f"普段は{stratpos.ROLE_NAMES[r['slot_role']]}が立つ位置にいた（担当違いの可能性）")
@@ -834,7 +837,8 @@ def render_strat_map(r, players):
                  f"<text x='{X(x):.1f}' y='{Y(y) + 4.5:.1f}' text-anchor='middle' fill='#fff' font-size='12' "
                  f"font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
-    return (f"<div class='snap'><div><b>{esc(r['time'])} {esc(r['mech'])}</b>（型{r['type']}） ずれ：{names}</div>"
+    type_txt = f"（型{r['type']}）" if isinstance(r["type"], int) else ""
+    return (f"<div class='snap'><div><b>{esc(r['time'])} {esc(r['mech'])}</b>{type_txt} ずれ：{names}</div>"
             + "".join(g) + "<div class='sub'>● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（クリアした人の中央値。"
             "黄線でずれた人とつなぐ）／ "
             "◆ ギミックのオブジェクト ／ 上が北</div></div>")

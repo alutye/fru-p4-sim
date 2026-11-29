@@ -414,6 +414,11 @@ def expected_at(templates, run, t):
     return dict(zip(pids, expected))
 
 
+# 専用の判定（fof_check など）で見るので、テンプレートとの比較からは外す技
+# シンソイルセヴァーの解決：シンブレイズ・シンボルト・バウショック
+TEMPLATE_SKIP_IDS = {40156, 40142, 40143}
+
+
 def check_run(templates, run):
     """プル1つをテンプレートと照合する。最初の死亡より後のチェックポイントは見ない。
     戻り値: [{"cp", "t", "pids", "pts", "expected"(各人の担当位置 (x, y, 範囲の半径)), "flags": [...],
@@ -423,6 +428,8 @@ def check_run(templates, run):
     fd = run.first_death()
     seen = []  # 比べた時刻（同じ瞬間の別の技で二重に数えないため）
     for cp in templates["checkpoints"]:
+        if cp["ability"] in TEMPLATE_SKIP_IDS:   # 専用の判定があるギミック
+            continue
         t = occ.get((cp["ability"], cp["occurrence"]))
         if t is None or t > fd or any(abs(t - s) <= SAME_MOMENT_MS for s in seen):
             continue
@@ -592,3 +599,143 @@ def checkpoint_keys(runs, names):
              if names.get(k[0]) not in SKIP_ABILITY_NAMES and len(v) >= MIN_COVER * len(runs)]
     items.sort(key=lambda kv: statistics.median(t - runs[ri].start for ri, t in kv[1]))
     return items
+
+
+# ---------------------------------------------------------------- ギミック別：シンソイルセヴァー（P1）
+# 4人に順番に線（マーキング）がつき、1本ずつ解決する。クリアログ40件から分かった野良主流の処理：
+#   ・線の人：1本目・3本目は西、2本目・4本目は東で処理（色に関係なく）
+#   ・火（シンブレイズ）：同じ側の4人が線の人に集まる
+#   ・雷（シンボルト）：同じ側の無色2人が線の人の真北・真南に約2ヤルムずつ離れて立つ
+#   ・無色の4人：優先順位（FOF_PRIORITY）の上位2人が西、下位2人が東
+FOF_CAST_IDS = {40137, 40140}      # シンソイルセヴァー（詠唱）
+FOF_MARK_ID = 1001051              # マーキング（線がついた人のデバフ）
+FOF_FIRE_IDS = {40156}             # シンブレイズ（火の線の解決）
+FOF_BOLT_IDS = {40142}             # シンボルト（雷の線の解決）
+FOF_AUTO_IDS = {40116}             # P1 ボスのオートアタック（MT の判定に使う）
+FOF_PRIORITY = ["H1", "H2", "MT", "ST", "近接", "物理遠隔", "キャスター"]
+# ログからは区別しきれないロール（タンクスイッチで MT/ST が入れ替わる、近接2人のどちらが D1 か分からない）。
+# 同じ組の2人が西と東の境目になったときは、どちらが西でもよいことにする
+FOF_SAME_RANK = {"MT": "T", "ST": "T"}
+FOF_FIRE_R = 5.0                   # 火：線の人からこれより離れていたら「頭割りから離れていた」（ヤルム）
+FOF_BOLT_DY = 2.1                  # 雷：無色が立つ南北の距離（ヤルム）
+FOF_BOLT_TOL = 2.5                 # 雷：その位置からこれより離れていたら「ずれ」（ヤルム）
+FOF_SIDE_MARGIN = 1.0              # 中心線からこれ以内は東西を判定しない（ヤルム）
+FOF_INTERVAL_MS = 2500             # 線の解決の間隔（途中で倒れて解決が抜けても何本目か分かるように）
+FOF_NAME = "シンソイルセヴァー"
+
+PURE_HEALERS = {"WhiteMage", "Astrologian"}
+MELEE = {"Monk", "Dragoon", "Ninja", "Samurai", "Reaper", "Viper"}
+PHYS_RANGED = {"Bard", "Machinist", "Dancer"}
+
+
+def role8(sub, pid, mt):
+    """ログから推定するロール：MT はボスのオートアタックを一番受けた人、H1 はピュアヒーラー"""
+    if sub in TANKS:
+        return "MT" if pid == mt else "ST"
+    if sub in HEALERS:
+        return "H1" if sub in PURE_HEALERS else "H2"
+    return "近接" if sub in MELEE else "物理遠隔" if sub in PHYS_RANGED else "キャスター"
+
+
+def fof_check(events, run):
+    """シンソイルセヴァーの立ち位置を判定する。戻り値は check_run と同じ形のリスト（解決ごと）"""
+    # レポートには別のプルの参加者もいるので、このプルで座標が記録されている人だけ
+    P = {p: a for p, a in run.players.items() if run.tracks.get(p)}
+    st = next((e["timestamp"] for e in events if e.get("type") == "begincast" and e.get("abilityGameID") in FOF_CAST_IDS), None)
+    if st is None:
+        return []
+    marks = [e for e in events if e.get("type") == "applydebuff" and e.get("abilityGameID") == FOF_MARK_ID
+             and e.get("targetID") in P and st - 1000 <= e["timestamp"] <= st + 15000][:4]
+    # k 本目の線の解決＝ボスの k 回目のシンブレイズ／シンボルトの詠唱（火の頭割りは組の全員に当たるので、
+    # 線の人への命中では順番を決めない）。立ち位置は、その技が最初に当たる0.3秒前で見る
+    casts = [e for e in events if e.get("type") == "cast" and e.get("abilityGameID") in FOF_FIRE_IDS | FOF_BOLT_IDS
+             and st < e["timestamp"] < st + 30000]
+    tethers = []
+    for c in casts:
+        i = round((c["timestamp"] - casts[0]["timestamp"]) / FOF_INTERVAL_MS)  # 何本目（0始まり）
+        if i >= len(marks) or any(t["n"] == i + 1 for t in tethers):
+            continue
+        hit = next((e for e in events if e.get("type") == "damage" and e.get("abilityGameID") == c["abilityGameID"]
+                    and e["timestamp"] >= c["timestamp"]), None)
+        if hit is None:
+            continue
+        tethers.append({"n": i + 1, "pid": marks[i]["targetID"], "fire": c["abilityGameID"] in FOF_FIRE_IDS,
+                        "t": hit["timestamp"] - 300, "west": i % 2 == 0})
+    if not tethers:
+        return []
+    autos = Counter(e["targetID"] for e in events if e.get("type") == "damage" and e.get("abilityGameID") in FOF_AUTO_IDS
+                    and e.get("targetID") in P and e["timestamp"] < st)
+    mt = autos.most_common(1)[0][0] if autos else None
+    roles = {p: role8(P[p]["subType"], p, mt) for p in P}
+    tpids = {m["targetID"] for m in marks}
+    # 線の人の西東は線の順番、無色の西東は優先順位（上位2人が西）。境目が同じ組なら、その人たちはどちらでもよい
+    side_of = {m["targetID"]: i % 2 == 0 for i, m in enumerate(marks)}
+    either = []   # 優先順位の順
+    if len(marks) == 4:
+        unt = sorted((p for p in P if p not in tpids), key=lambda p: FOF_PRIORITY.index(roles[p]))
+        for k, p in enumerate(unt):
+            side_of[p] = k < 2
+        rank = lambda p: FOF_SAME_RANK.get(roles[p], roles[p])
+        if len(unt) == 4 and rank(unt[1]) == rank(unt[2]):
+            either = [p for p in unt if rank(p) == rank(unt[1])]
+    fd = run.first_death()
+    out, reported = [], set()
+    for t in tethers:
+        if t["t"] > fd:
+            break
+        pts, pids = run.snapshot(t["t"])
+        if t["pid"] not in pids:
+            continue
+        pos = dict(zip(pids, pts))
+        x0, y0 = pos[t["pid"]]
+        color = "火" if t["fire"] else "雷"
+        side = lambda w: "西" if w else "東"
+        expected = {p: (x, y, RANGE_MIN) for p, (x, y) in pos.items()}
+        flags = []
+
+        def flag(p, key, msg, exp):
+            expected[p] = (exp[0], exp[1], RANGE_MIN)
+            if (p, key) not in reported:
+                reported.add((p, key))
+                flags.append({"pid": p, "kind": "fof", "msg": msg, "dev": math.dist(pos[p], exp)})
+
+        # どちらでもよい2人（MT/ST など）が2人とも同じ側にいたら、どちらか一方は反対側のはず
+        ei = [p for p in either if p in pos and abs(pos[p][0] - 100) > FOF_SIDE_MARGIN]
+        if len(ei) == 2 and (pos[ei[0]][0] < 100) == (pos[ei[1]][0] < 100):
+            here = pos[ei[0]][0] < 100
+            names = "・".join(roles[p] for p in ei)
+            for p in ei:
+                flag(p, "side", f"無色の{names}のどちらか一方は{side(not here)}で処理するはずが、2人とも{side(here)}にいた",
+                     (200 - pos[p][0], pos[p][1]))
+        # 東西（線の人・無色）
+        for p, (x, y) in pos.items():
+            if p not in side_of or p in either or abs(x - 100) <= FOF_SIDE_MARGIN:
+                continue
+            if (x < 100) != side_of[p]:
+                who = f"線{[i + 1 for i, m in enumerate(marks) if m['targetID'] == p][0]}の人" if p in tpids else \
+                    f"無色（優先 {roles[p]}）"
+                flag(p, "side", f"{who}は{side(side_of[p])}で処理するはずが{side(not side_of[p])}にいた", (200 - x, y))
+        # 組の中の立ち方（線の人と同じ側にいるはずの人。どちらでもよい人は実際にいた側で数える）
+        group = [p for p in pos if p != t["pid"]
+                 and (((pos[p][0] < 100) == t["west"]) if p in either else side_of.get(p) == t["west"])]
+        if t["fire"]:
+            for p in group:
+                d = math.dist(pos[p], (x0, y0))
+                if d > FOF_FIRE_R:
+                    flag(p, f"fire{t['n']}", f"火の線（{t['n']}本目）の頭割りから{d:.1f}ヤルム離れていた", (x0, y0))
+        else:
+            spots = [(x0, y0 - FOF_BOLT_DY), (x0, y0 + FOF_BOLT_DY)]
+            unt = [p for p in group if p not in tpids]
+            if len(unt) == 2:
+                a, b = unt
+                cost1 = math.dist(pos[a], spots[0]) + math.dist(pos[b], spots[1])
+                cost2 = math.dist(pos[a], spots[1]) + math.dist(pos[b], spots[0])
+                pairs = [(a, spots[0]), (b, spots[1])] if cost1 <= cost2 else [(a, spots[1]), (b, spots[0])]
+                for p, sp in pairs:
+                    d = math.dist(pos[p], sp)
+                    if d > FOF_BOLT_TOL:
+                        flag(p, f"bolt{t['n']}", f"雷の線（{t['n']}本目）の{'北' if sp[1] < y0 else '南'}の位置から{d:.1f}ヤルムずれていた", sp)
+        out.append({"cp": {"name": FOF_NAME, "occurrence": t["n"], "ability": None}, "t": t["t"],
+                    "pids": pids, "pts": pts, "expected": [expected[p] for p in pids], "type": color,
+                    "flags": flags, "group_flags": [], "anchors": {}, "mech_label": f"{FOF_NAME}（{t['n']}本目・{color}）"})
+    return out
