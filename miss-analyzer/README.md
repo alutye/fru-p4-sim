@@ -56,7 +56,7 @@ https://alutye.github.io/fru-sim/miss-analyzer/ を開いてURLを貼り「解�
 ```
 python strat_learn.py <キャラクターページやレポートのURL> [...] [--label 説明]
 ```
-- キャラクターページ（例：`https://ja.fflogs.com/character/jp/pandaemonium/goki%20bushi?zone=65&boss=1079`）
+- キャラクターページ（例：`https://ja.fflogs.com/character/jp/chocobo/hal%20malu?zone=65&boss=1079`）
   ならそのキャラのクリア全部、レポートURLならそのレポートのクリアを使います。複数並べると全部まとめて学習します。
 - イベントは `cache/` に保存されます（GitHubには上げない）。クリア40件で30分ほどかかります。
 - 4分割の交差検証で、学習に使っていないクリアでもずれが出やすいチェックポイント（15%超）は使いません。
