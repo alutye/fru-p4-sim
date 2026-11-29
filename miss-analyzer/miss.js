@@ -549,13 +549,13 @@ function renderStrat(st, players) {
   return h.join("");
 }
 
-// 立ち位置ずれの図：点=実際の位置、白い輪=クリアログでの担当位置（ずれた人だけ）
+// 立ち位置ずれの図：点=実際の位置、点線の〇=野良主流（クリアログ）での担当位置（全員分）
 function renderStratMap(r, players) {
   const flagged = new Set(r.flags.map((f) => f.pid));
   const pts = new Map(r.pids.map((p, i) => [p, r.pts[i]]));
   const exp = new Map(r.pids.map((p, i) => [p, r.expected[i]]));
   const anc = Object.values(r.anchors).flat();
-  const allp = [...pts.values(), ...[...flagged].map((p) => exp.get(p)), ...anc];
+  const allp = [...pts.values(), ...exp.values(), ...anc];
   const cx = 100, cy = 100;
   const half = Math.max(20, ...allp.map(([x, y]) => Math.max(Math.abs(x - cx), Math.abs(y - cy)) + 3));
   const W = 360, k = W / (2 * half);
@@ -570,10 +570,13 @@ function renderStratMap(r, players) {
     g.push(`<rect x="${(+X(x) - 5).toFixed(1)}" y="${(+Y(y) - 5).toFixed(1)}" width="10" height="10" ` +
       `transform="rotate(45 ${X(x)} ${Y(y)})" fill="var(--mirror)" opacity=".8"/>`);
   }
+  for (const [pid, [ex, ey]] of exp) {
+    g.push(`<circle cx="${X(ex)}" cy="${Y(ey)}" r="10" fill="none" stroke="#fff" stroke-width="1.5" stroke-dasharray="3 3" ` +
+      `opacity="${flagged.has(pid) ? 1 : 0.55}"><title>${esc(players.get(pid).name)} の担当位置（野良主流）</title></circle>`);
+  }
   for (const pid of flagged) {
     const [x, y] = pts.get(pid), [ex, ey] = exp.get(pid);
-    g.push(`<line x1="${X(x)}" y1="${Y(y)}" x2="${X(ex)}" y2="${Y(ey)}" stroke="var(--bait)" stroke-width="1.5"/>` +
-      `<circle cx="${X(ex)}" cy="${Y(ey)}" r="10" fill="none" stroke="#fff" stroke-width="2"><title>${esc(players.get(pid).name)} の担当位置（クリアログ）</title></circle>`);
+    g.push(`<line x1="${X(x)}" y1="${Y(y)}" x2="${X(ex)}" y2="${Y(ey)}" stroke="var(--bait)" stroke-width="1.5"/>`);
   }
   for (const [pid, [x, y]] of pts) {
     const a = players.get(pid), j = job(a.subType);
@@ -585,7 +588,7 @@ function renderStratMap(r, players) {
   g.push("</svg>");
   const names = [...flagged].map((p) => esc(players.get(p).name)).join("、");
   return `<div class="snap"><div><b>${esc(r.time)} ${esc(r.mech)}</b>（型${r.type}） ずれ：${names}</div>${g.join("")}` +
-    `<p class="sub">● 実際の位置（黄色の輪=ずれた人）／ 白い輪=クリアログでの担当位置 ／ ◆ ギミックのオブジェクト ／ 上が北</p></div>`;
+    `<p class="sub">● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（黄線でずれた人とつなぐ）／ ◆ ギミックのオブジェクト ／ 上が北</p></div>`;
 }
 
 function render({ rep, players, pulls }, code) {

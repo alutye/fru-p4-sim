@@ -768,12 +768,12 @@ def render_strat(st, players):
 
 
 def render_strat_map(r, players):
-    """立ち位置ずれの図：点=実際の位置、白い輪=クリアログでの担当位置（ずれた人だけ）"""
+    """立ち位置ずれの図：点=実際の位置、点線の〇=野良主流（クリアログ）での担当位置（全員分）"""
     flagged = {f["pid"]: f for f in r["flags"]}
     pts = dict(zip(r["pids"], r["pts"]))
     exp = dict(zip(r["pids"], r["expected"]))
     anc = [p for v in r["anchors"].values() for p in v]
-    allp = list(pts.values()) + [exp[p] for p in flagged] + anc
+    allp = list(pts.values()) + list(exp.values()) + anc
     cx, cy = 100.0, 100.0
     half = max([20.0] + [max(abs(x - cx), abs(y - cy)) + 3 for x, y in allp])
     W = 360
@@ -791,11 +791,13 @@ def render_strat_map(r, players):
     for x, y in anc:
         g.append(f"<rect x='{X(x) - 5:.1f}' y='{Y(y) - 5:.1f}' width='10' height='10' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='#7fd4f0' opacity='.8'/>")
+    for pid, (ex, ey) in exp.items():
+        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='10' fill='none' stroke='#fff' stroke-width='1.5' "
+                 f"stroke-dasharray='3 3' opacity='{1 if pid in flagged else .55}'>"
+                 f"<title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
     for pid in flagged:
         (x, y), (ex, ey) = pts[pid], exp[pid]
-        g.append(f"<line x1='{X(x):.1f}' y1='{Y(y):.1f}' x2='{X(ex):.1f}' y2='{Y(ey):.1f}' stroke='#f0c060' stroke-width='1.5'/>"
-                 f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='10' fill='none' stroke='#fff' stroke-width='2'>"
-                 f"<title>{esc(players[pid]['name'])} の担当位置（クリアログ）</title></circle>")
+        g.append(f"<line x1='{X(x):.1f}' y1='{Y(y):.1f}' x2='{X(ex):.1f}' y2='{Y(ey):.1f}' stroke='#f0c060' stroke-width='1.5'/>")
     for pid, (x, y) in pts.items():
         a = players[pid]
         job = JOBS.get(a["subType"], a["subType"])
@@ -807,7 +809,7 @@ def render_strat_map(r, players):
                  f"font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
     return (f"<div class='snap'><div><b>{esc(r['time'])} {esc(r['mech'])}</b>（型{r['type']}） ずれ：{names}</div>"
-            + "".join(g) + "<div class='sub'>● 実際の位置（黄色の輪=ずれた人）／ 白い輪=クリアログでの担当位置 ／ "
+            + "".join(g) + "<div class='sub'>● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（黄線でずれた人とつなぐ）／ "
             "◆ ギミックのオブジェクト ／ 上が北</div></div>")
 
 
