@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""
+FF Logs ミス解析ツール（絶エデン / FRU 向け、他の零式・絶でも動作）
+
+使い方:
+    python fru_miss.py <FF LogsのURL>
+    python fru_miss.py                 # 起動後にURLを貼り付け
+
+URLに ?fight=12 や #fight=last が付いていればそのプルだけ、
+付いていなければレポート内の全プルをまとめて解析します。
+
+初回だけ FF Logs の API クライアントID / シークレットを聞かれます
+（https://ja.fflogs.com/api/clients で作成）。fflogs_config.json に保存されます。
+"""
+
+import base64
+import getpass
+import html
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+import webbrowser
+from collections import Counter, defaultdict
+from pathlib import Path
+
+TOKEN_URL = "https://www.fflogs.com/oauth/token"
+API_URL = "https://ja.fflogs.com/api/v2/client"
+SITE = "https://ja.fflogs.com"
+HERE = Path(__file__).resolve().parent
+CONFIG_PATH = HERE / "fflogs_config.json"
+
+# ミスの目印になるデバフ（日本語 / 英語どちらのログでも拾えるように両方）
+# 処理上わざと付くもの（タンクスイッチ等）が混ざる場合は fflogs_config.json の
+# "ignore_debuffs" に名前を追加すると除外できます。
+MISTAKE_DEBUFFS = {
+    "被ダメージ上昇": "被ダメ上昇",
+    "Vulnerability Up": "被ダメ上昇",
+    "ダメージ低下": "与ダメ低下",
+    "Damage Down": "与ダメ低下",
+}
+
+# 全滅確定後の巻き込まれ死を区別するための閾値
+WIPE_TAIL_MS = 5000  # 全滅プルの終了5秒以内の死亡は「全滅時」扱い
+
+JOBS = {
+    "Paladin": "ナイト", "Warrior": "戦士", "DarkKnight": "暗黒", "Gunbreaker": "ガンブレ",
+    "WhiteMage": "白", "Scholar": "学者", "Astrologian": "占星", "Sage": "賢者",
+    "Monk": "モンク", "Dragoon": "竜", "Ninja": "忍者", "Samurai": "侍", "Reaper": "リーパー",
+    "Viper": "ヴァイパー", "Bard": "詩人", "Machinist": "機工", "Dancer": "踊り子",
+    "BlackMage": "黒", "Summoner": "召喚", "RedMage": "赤", "Pictomancer": "ピクト",
+    "BlueMage": "青",
+}
+ROLE_ORDER = ["Paladin", "Warrior", "DarkKnight", "Gunbreaker",
+              "WhiteMage", "Scholar", "Astrologian", "Sage",
+              "Monk", "Dragoon", "Ninja", "Samurai", "Reaper", "Viper",
+              "Bard", "Machinist", "Dancer",
+              "BlackMage", "Summoner", "RedMage", "Pictomancer", "BlueMage"]
+
+
+# ---------------------------------------------------------------- 設定・認証
+def load_config():
+    cfg = {}
+    if CONFIG_PATH.exists():
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    cid = os.environ.get("FFLOGS_CLIENT_ID") or cfg.get("client_id")
+    sec = os.environ.get("FFLOGS_CLIENT_SECRET") or cfg.get("client_secret")
+    if not cid or not sec:
+        print("FF Logs の API クライアントが必要です（初回のみ）。")
+        print("  1. https://ja.fflogs.com/api/clients を開いて「Create Client」")
+        print("  2. 名前は自由、Redirect URL は http://localhost でOK、Public Client はチェックしない")
+        print("  3. 表示された Client ID と Client Secret を下に貼り付け\n")
+        cid = input("Client ID: ").strip()
+        sec = getpass.getpass("Client Secret（入力は表示されません）: ").strip()
+        cfg["client_id"], cfg["client_secret"] = cid, sec
+        cfg.setdefault("ignore_debuffs", [])
+        CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"→ {CONFIG_PATH.name} に保存しました\n")
+    cfg["client_id"], cfg["client_secret"] = cid, sec
+    return cfg
+
+
+def get_token(cid, sec):
+    auth = base64.b64encode(f"{cid}:{sec}".encode()).decode()
+    req = urllib.request.Request(
+        TOKEN_URL, data=b"grant_type=client_credentials",
+        headers={"Authorization": f"Basic {auth}",
+                 "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)["access_token"]
+    except urllib.error.HTTPError as e:
+        sys.exit(f"トークン取得に失敗しました（{e.code}）。Client ID / Secret を確認してください。"
+                 f"\n設定し直すときは {CONFIG_PATH.name} を削除して再実行。")
+
+
+class Api:
+    def __init__(self, token):
+        self.token = token
+
+    def gql(self, query, variables):
+        body = json.dumps({"query": query, "variables": variables}).encode()
+        req = urllib.request.Request(API_URL, data=body, headers={
+            "Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                res = json.load(r)
+        except urllib.error.HTTPError as e:
+            sys.exit(f"FF Logs API エラー {e.code}: {e.read()[:300].decode(errors='ignore')}")
+        if res.get("errors"):
+            msg = res["errors"][0].get("message", res["errors"])
+            sys.exit(f"FF Logs API エラー: {msg}\n（非公開ログは解析できません。公開設定を確認してください）")
+        return res["data"]
+
+
+# ---------------------------------------------------------------- 取得
+REPORT_Q = """
+query($code:String!){ reportData{ report(code:$code){
+  title startTime
+  fights(killType:Encounters){ id encounterID name startTime endTime kill
+    fightPercentage lastPhase phaseTransitions{ id startTime } }
+  phases{ encounterID phases{ id name } }
+  masterData(translate:true){
+    actors(type:"Player"){ id name subType server }
+    abilities{ gameID name } }
+}}}"""
+
+EVENTS_Q = """
+query($code:String!,$f:[Int]!,$dt:EventDataType!,$h:HostilityType!,$s:Float!,$e:Float!){
+ reportData{ report(code:$code){
+  events(fightIDs:$f,dataType:$dt,hostilityType:$h,startTime:$s,endTime:$e,limit:10000,translate:true){
+    data nextPageTimestamp }}}}"""
+
+
+def fetch_events(api, code, fight, data_type):
+    out, start = [], fight["startTime"]
+    while start is not None:
+        d = api.gql(EVENTS_Q, {"code": code, "f": [fight["id"]], "dt": data_type,
+                               "h": "Friendlies", "s": start, "e": fight["endTime"]})
+        ev = d["reportData"]["report"]["events"]
+        out.extend(ev["data"])
+        start = ev.get("nextPageTimestamp")
+    return out
+
+
+def parse_url(text):
+    text = text.strip()
+    m = re.search(r"reports/([A-Za-z0-9]{16})", text) or re.fullmatch(r"([A-Za-z0-9]{16})", text)
+    if not m:
+        sys.exit("FF Logs のレポートURLが読み取れませんでした: " + text)
+    f = re.search(r"fight=(\d+|last)", text)
+    return m.group(1), (f.group(1) if f else None)
+
+
+# ---------------------------------------------------------------- 解析
+def mmss(ms):
+    s = max(0, int(ms // 1000))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def analyze(api, code, fight_sel, cfg):
+    print("レポート情報を取得中…")
+    rep = api.gql(REPORT_Q, {"code": code})["reportData"]["report"]
+    if rep is None:
+        sys.exit("レポートが見つかりません（URL違い or 非公開）")
+    fights = rep["fights"]
+    if not fights:
+        sys.exit("このレポートにボス戦が見つかりません")
+    if fight_sel == "last":
+        fights = [fights[-1]]
+    elif fight_sel:
+        fights = [f for f in fights if f["id"] == int(fight_sel)]
+        if not fights:
+            sys.exit(f"fight={fight_sel} が見つかりません")
+
+    players = {a["id"]: a for a in rep["masterData"]["actors"]}
+    abil = {a["gameID"]: a["name"] for a in rep["masterData"]["abilities"]}
+    phase_names = {}
+    for p in rep.get("phases") or []:
+        phase_names[p["encounterID"]] = {ph["id"]: ph["name"] for ph in p["phases"]}
+    ignore = set(cfg.get("ignore_debuffs", []))
+
+    def pname(pid):
+        a = players.get(pid)
+        return a["name"] if a else f"#{pid}"
+
+    def phase_at(fight, ts):
+        cur = None
+        for t in fight.get("phaseTransitions") or []:
+            if t["startTime"] <= ts:
+                cur = t["id"]
+        if cur is None:
+            return ""
+        return phase_names.get(fight["encounterID"], {}).get(cur, f"P{cur}")
+
+    pulls = []
+    for i, f in enumerate(fights, 1):
+        print(f"  [{i}/{len(fights)}] プル #{f['id']} を解析中…")
+        deaths = [e for e in fetch_events(api, code, f, "Deaths")
+                  if e.get("type") == "death" and e.get("targetID") in players]
+        dmg = [e for e in fetch_events(api, code, f, "DamageTaken")
+               if e.get("type") == "damage" and e.get("targetID") in players]
+        debuffs = [e for e in fetch_events(api, code, f, "Debuffs")
+                   if e.get("type") in ("applydebuff", "applydebuffstack")
+                   and e.get("targetID") in players]
+
+        hits_by_target = defaultdict(list)
+        for e in dmg:
+            hits_by_target[e["targetID"]].append(e)
+
+        death_rows = []
+        for n, d in enumerate(sorted(deaths, key=lambda e: e["timestamp"]), 1):
+            ts = d["timestamp"]
+            prior = [h for h in hits_by_target[d["targetID"]] if ts - 10000 <= h["timestamp"] <= ts]
+            last_hits = prior[-3:]
+            kid = d.get("killingAbilityGameID") or d.get("abilityGameID")
+            if not kid and last_hits:
+                kid = last_hits[-1].get("abilityGameID")
+            killer = abil.get(kid, "不明") if kid else "不明（デバフ/即死など）"
+            death_rows.append({
+                "n": n, "pid": d["targetID"], "name": pname(d["targetID"]),
+                "time": mmss(ts - f["startTime"]), "phase": phase_at(f, ts),
+                "ability": killer,
+                "wipe_tail": (not f["kill"]) and f["endTime"] - ts <= WIPE_TAIL_MS,
+                "hits": [{"ability": abil.get(h.get("abilityGameID"), "?"),
+                          "amount": h.get("amount", 0) + h.get("absorbed", 0),
+                          "overkill": h.get("overkill", 0),
+                          "time": mmss(h["timestamp"] - f["startTime"])} for h in last_hits],
+            })
+
+        debuff_rows = []
+        for e in sorted(debuffs, key=lambda e: e["timestamp"]):
+            nm = abil.get(e.get("abilityGameID"), "")
+            if nm in MISTAKE_DEBUFFS and nm not in ignore:
+                # 直前1秒に同じ人へ当たった攻撃 = 原因の可能性が高い
+                cause = [h for h in hits_by_target[e["targetID"]]
+                         if 0 <= e["timestamp"] - h["timestamp"] <= 1000]
+                debuff_rows.append({
+                    "pid": e["targetID"], "name": pname(e["targetID"]),
+                    "kind": MISTAKE_DEBUFFS[nm], "debuff": nm,
+                    "time": mmss(e["timestamp"] - f["startTime"]),
+                    "phase": phase_at(f, e["timestamp"]),
+                    "cause": abil.get(cause[-1].get("abilityGameID"), "?") if cause else "?",
+                })
+
+        dur = f["endTime"] - f["startTime"]
+        last_phase = phase_names.get(f["encounterID"], {}).get(f.get("lastPhase"), "")
+        pulls.append({
+            "id": f["id"], "name": f["name"], "kill": f["kill"],
+            "percent": f.get("fightPercentage"), "duration": mmss(dur),
+            "last_phase": last_phase, "deaths": death_rows, "debuffs": debuff_rows,
+            "link": f"{SITE}/reports/{code}?fight={f['id']}&type=deaths",
+        })
+    return rep, players, pulls
+
+
+def summarize(players, pulls):
+    stat = {pid: Counter() for pid in players}
+    by_mech = defaultdict(Counter)
+    for p in pulls:
+        real = [d for d in p["deaths"] if not d["wipe_tail"]]
+        if real:
+            stat[real[0]["pid"]]["first"] += 1
+        for d in p["deaths"]:
+            if d["wipe_tail"]:
+                stat[d["pid"]]["tail"] += 1
+            else:
+                stat[d["pid"]]["death"] += 1
+                by_mech[f"{d['phase']}｜{d['ability']}"][d["name"]] += 1
+        for b in p["debuffs"]:
+            stat[b["pid"]][b["kind"]] += 1
+            by_mech[f"{b['phase']}｜{b['cause']}（{b['kind']}）"][b["name"]] += 1
+    return stat, by_mech
+
+
+# ---------------------------------------------------------------- 出力
+CSS = """
+body{font-family:'Segoe UI','Hiragino Sans','Yu Gothic UI',sans-serif;background:#15161b;color:#e6e6ea;
+ margin:0;padding:24px;line-height:1.5}
+h1{font-size:20px;margin:0 0 4px} h2{font-size:16px;margin:28px 0 8px;border-left:4px solid #7aa2f7;padding-left:8px}
+.sub{color:#9a9aa5;font-size:13px}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:6px 0}
+th,td{padding:6px 8px;border-bottom:1px solid #2a2c35;text-align:left;vertical-align:top}
+th{color:#9a9aa5;font-weight:600;background:#1c1d24;position:sticky;top:0}
+td.n{text-align:right;font-variant-numeric:tabular-nums}
+.bad{color:#ff7a85;font-weight:700} .warn{color:#f0c060} .dim{color:#6b6b78}
+.kill{color:#7ee0a0;font-weight:700} .wipe{color:#ff9aa2}
+details{background:#1c1d24;border-radius:8px;margin:8px 0;padding:6px 12px}
+summary{cursor:pointer;padding:4px 0} a{color:#7aa2f7}
+.bar{display:inline-block;height:8px;background:#ff7a85;border-radius:4px;vertical-align:middle}
+.tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:4px;background:#2a2c35;margin-left:4px}
+"""
+
+
+def esc(s):
+    return html.escape(str(s))
+
+
+def render(rep, code, players, pulls):
+    stat, by_mech = summarize(players, pulls)
+    order = sorted(players, key=lambda pid: (
+        ROLE_ORDER.index(players[pid]["subType"]) if players[pid]["subType"] in ROLE_ORDER else 99,
+        players[pid]["name"]))
+    # このレポートに実際に参加していた人だけ
+    active = {d["pid"] for p in pulls for d in p["deaths"]} | {b["pid"] for p in pulls for b in p["debuffs"]}
+    order = [pid for pid in order if pid in active or len(players) <= 8]
+    kills = sum(p["kill"] for p in pulls)
+
+    h = [f"<!DOCTYPE html><html lang='ja'><head><meta charset='utf-8'><title>ミス解析 - {esc(rep['title'])}</title>"
+         f"<style>{CSS}</style></head><body>"]
+    h.append(f"<h1>ミス解析：{esc(rep['title'])}</h1>")
+    h.append(f"<div class='sub'>{len(pulls)} プル（クリア {kills}）・"
+             f"<a href='{SITE}/reports/{code}' target='_blank'>FF Logsで開く</a>・"
+             f"全滅確定後{WIPE_TAIL_MS // 1000}秒以内の死亡は「全滅時」として別集計</div>")
+
+    # 人別
+    h.append("<h2>人別まとめ</h2><table><tr><th>プレイヤー</th><th>ジョブ</th><th>最初に死んだ回数</th>"
+             "<th>死亡</th><th>被ダメ上昇</th><th>与ダメ低下</th><th class='dim'>全滅時の死亡</th></tr>")
+    mx = max([stat[pid]["first"] for pid in order] + [1])
+    for pid in sorted(order, key=lambda x: (-stat[x]["first"], -stat[x]["death"],
+                                             -(stat[x]["被ダメ上昇"] + stat[x]["与ダメ低下"]))):
+        s, a = stat[pid], players[pid]
+        bar = f"<span class='bar' style='width:{int(60 * s['first'] / mx)}px'></span> " if s["first"] else ""
+        h.append(f"<tr><td>{esc(a['name'])}</td><td>{esc(JOBS.get(a['subType'], a['subType']))}</td>"
+                 f"<td class='n {'bad' if s['first'] else 'dim'}'>{bar}{s['first']}</td>"
+                 f"<td class='n {'warn' if s['death'] else 'dim'}'>{s['death']}</td>"
+                 f"<td class='n {'warn' if s['被ダメ上昇'] else 'dim'}'>{s['被ダメ上昇']}</td>"
+                 f"<td class='n {'warn' if s['与ダメ低下'] else 'dim'}'>{s['与ダメ低下']}</td>"
+                 f"<td class='n dim'>{s['tail']}</td></tr>")
+    h.append("</table>")
+
+    # ギミック別
+    h.append("<h2>ギミック別（どこで誰が）</h2><table><tr><th>フェーズ｜原因</th><th>回数</th><th>内訳</th></tr>")
+    for mech, c in sorted(by_mech.items(), key=lambda kv: -sum(kv[1].values()))[:40]:
+        who = "、".join(f"{esc(n)}×{k}" for n, k in c.most_common())
+        h.append(f"<tr><td>{esc(mech)}</td><td class='n'>{sum(c.values())}</td><td>{who}</td></tr>")
+    h.append("</table>")
+
+    # プル別
+    h.append("<h2>プル別</h2>")
+    for p in pulls:
+        real = [d for d in p["deaths"] if not d["wipe_tail"]]
+        res = "<span class='kill'>クリア</span>" if p["kill"] else \
+            f"<span class='wipe'>全滅</span> {esc(p['last_phase'])} 残り{p['percent']:.1f}%" if p["percent"] is not None else "全滅"
+        first = f" ／ 最初の死亡：<b>{esc(real[0]['name'])}</b>（{esc(real[0]['phase'])} {esc(real[0]['ability'])}）" if real else ""
+        h.append(f"<details><summary>#{p['id']} {res}（{p['duration']}）{first}</summary>")
+        h.append(f"<div class='sub'><a href='{p['link']}' target='_blank'>このプルをFF Logsで見る</a></div>")
+        if p["deaths"]:
+            h.append("<table><tr><th>#</th><th>時間</th><th>フェーズ</th><th>死亡者</th><th>死因</th><th>直前の被弾（最大3件）</th></tr>")
+            for d in p["deaths"]:
+                hits = "<br>".join(f"{esc(x['time'])} {esc(x['ability'])} {x['amount']:,}"
+                                   + (f" <span class='bad'>(超過{x['overkill']:,})</span>" if x["overkill"] else "")
+                                   for x in d["hits"]) or "<span class='dim'>なし</span>"
+                cls = "dim" if d["wipe_tail"] else ""
+                tag = "<span class='tag'>全滅時</span>" if d["wipe_tail"] else ""
+                h.append(f"<tr class='{cls}'><td class='n'>{d['n']}</td><td>{d['time']}</td><td>{esc(d['phase'])}</td>"
+                         f"<td>{esc(d['name'])}{tag}</td><td>{esc(d['ability'])}</td><td>{hits}</td></tr>")
+            h.append("</table>")
+        if p["debuffs"]:
+            h.append("<table><tr><th>時間</th><th>フェーズ</th><th>対象</th><th>デバフ</th><th>直前の被弾（原因候補）</th></tr>")
+            for b in p["debuffs"]:
+                h.append(f"<tr><td>{b['time']}</td><td>{esc(b['phase'])}</td><td>{esc(b['name'])}</td>"
+                         f"<td>{esc(b['debuff'])}</td><td>{esc(b['cause'])}</td></tr>")
+            h.append("</table>")
+        if not p["deaths"] and not p["debuffs"]:
+            h.append("<div class='sub'>死亡・ミスデバフなし</div>")
+        h.append("</details>")
+    h.append("<p class='sub'>※ 死亡と「被ダメージ上昇」「ダメージ低下」から機械的に判定しています。"
+             "処理上わざと付くデバフや、他人のミスに巻き込まれた死亡も含まれるので、最終判断はプル別の詳細で確認してください。</p>")
+    h.append("</body></html>")
+    return "".join(h)
+
+
+def print_summary(players, pulls):
+    stat, _ = summarize(players, pulls)
+    rows = [(players[pid]["name"], JOBS.get(players[pid]["subType"], players[pid]["subType"]), s)
+            for pid, s in stat.items() if sum(s.values())]
+    rows.sort(key=lambda r: (-r[2]["first"], -r[2]["death"]))
+    print("\n=== 人別まとめ（最初に死んだ回数 / 死亡 / 被ダメ上昇 / 与ダメ低下）===")
+    for name, job, s in rows:
+        print(f"  {name:<20} {job:<6} 先死{s['first']:>3}  死亡{s['death']:>3}  "
+              f"被ダメ{s['被ダメ上昇']:>3}  与ダメ{s['与ダメ低下']:>3}")
+
+
+def main():
+    url = sys.argv[1] if len(sys.argv) > 1 else input("FF Logs のURLを貼り付けて Enter: ")
+    code, fight_sel = parse_url(url)
+    cfg = load_config()
+    api = Api(get_token(cfg["client_id"], cfg["client_secret"]))
+    rep, players, pulls = analyze(api, code, fight_sel, cfg)
+    print_summary(players, pulls)
+    out = HERE / "reports" / f"miss_{code}{'_' + fight_sel if fight_sel else ''}.html"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text(render(rep, code, players, pulls), encoding="utf-8")
+    print(f"\nレポートを保存しました: {out}")
+    webbrowser.open(out.as_uri())
+
+
+if __name__ == "__main__":
+    main()
