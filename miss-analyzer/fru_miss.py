@@ -49,6 +49,10 @@ MASS_DEATH_MS = 2000
 MASS_DEATH_MIN = 2
 # 立ち位置図：致命打の何ミリ秒前からの移動を軌跡として描くか
 POS_TRAIL_MS = 3000
+# 立ち位置図に描く敵：ボス（プレイヤーの攻撃を一番受けている敵）と、名前がこれに当たるもの
+MAP_NPC_NAMES = {"氷面鏡", "Frozen Mirror"}
+# gameID がこれ以上の NPC はギミック用の見えない補助オブジェクト
+HELPER_GAME_ID = 2000000
 
 JOBS = {
     "Paladin": "ナイト", "Warrior": "戦士", "DarkKnight": "暗黒", "Gunbreaker": "ガンブレ",
@@ -129,7 +133,7 @@ query($code:String!){ reportData{ report(code:$code){
   phases{ encounterID phases{ id name } }
   masterData(translate:true){
     actors(type:"Player"){ id name subType server }
-    npcs: actors(type:"NPC"){ id name }
+    npcs: actors(type:"NPC"){ id name gameID }
     abilities{ gameID name } }
 }}}"""
 
@@ -149,18 +153,21 @@ query($code:String!,$f:[Int]!,$s:Float!,$e:Float!){
 
 def fetch_positions(api, code, fight, t_end, players):
     """t_end までの POS_TRAIL_MS 間の座標を、イベントの source/targetResources から集める。
-    戻り値: {actorID: [(ts, x, y), ...]}（x, y はヤルム）"""
+    戻り値: ({actorID: [(ts, x, y), ...]}（x, y はヤルム）, プレイヤーが攻撃した相手の回数)"""
     d = api.gql(POS_Q, {"code": code, "f": [fight["id"]],
                         "s": t_end - POS_TRAIL_MS, "e": t_end + 1})
     pos = defaultdict(list)
+    attacked = Counter()
     for e in d["reportData"]["report"]["events"]["data"]:
+        if e.get("type") == "damage" and e.get("sourceID") in players and e.get("targetID") not in players:
+            attacked[e.get("targetID")] += 1
         for side in ("source", "target"):
             r, aid = e.get(side + "Resources"), e.get(side + "ID")
             if r and "x" in r and aid is not None and aid >= 0:
                 pos[aid].append((e["timestamp"], r["x"] / 100, r["y"] / 100))
     for v in pos.values():
         v.sort()
-    return pos
+    return pos, attacked
 
 
 def fetch_events(api, code, fight, data_type):
@@ -205,7 +212,7 @@ def analyze(api, code, fight_sel, cfg):
             sys.exit(f"fight={fight_sel} が見つかりません")
 
     players = {a["id"]: a for a in rep["masterData"]["actors"]}
-    npcs = {a["id"]: a["name"] for a in rep["masterData"].get("npcs") or []}
+    npcs = {a["id"]: a for a in rep["masterData"].get("npcs") or []}
     abil = {a["gameID"]: a["name"] for a in rep["masterData"]["abilities"]}
     phase_names = {}
     for p in rep.get("phases") or []:
@@ -264,7 +271,7 @@ def analyze(api, code, fight_sel, cfg):
                 "mass": 0,
             })
         mark_mass_deaths(death_rows)
-        snaps = build_snapshots(api, code, f, death_rows, dmg, players, npcs)
+        snaps = build_snapshots(api, code, f, death_rows, players, npcs)
 
         debuff_rows = []
         for e in sorted(debuffs, key=lambda e: e["timestamp"]):
@@ -304,12 +311,7 @@ def mark_mass_deaths(rows):
             d["mass"] = len(group)
 
 
-def npc_label(name):
-    # ギミック用の見えないオブジェクトは "_rsv_..." のような内部名になっている
-    return "名前なしオブジェクト" if name.startswith("_rsv") else name
-
-
-def build_snapshots(api, code, fight, rows, dmg, players, npcs):
+def build_snapshots(api, code, fight, rows, players, npcs):
     """立ち位置図を作る場面：巻き込み死（同時多数死）と、巻き込みでない最初の死亡。"""
     real = [d for d in rows if not d["wipe_tail"]]
     moments = []  # (致命打の時刻, 死因ID, 死因名, 死者pid集合)
@@ -325,17 +327,16 @@ def build_snapshots(api, code, fight, rows, dmg, players, npcs):
             moments.append((d["kill_ts"], d["kill_id"], d["ability"], {d["pid"]}))
     snaps = []
     for t, kid, kname, dead in moments:
-        pos = fetch_positions(api, code, fight, t, players)
-        # 致命打と同じ攻撃が、どこから誰に当たったか（直前1秒）
-        hits = [(e.get("sourceID"), e["targetID"]) for e in dmg
-                if e.get("abilityGameID") == kid and 0 <= t - e["timestamp"] <= 1000]
-        sources = {sid for sid, _ in hits if sid in pos}
+        pos, attacked = fetch_positions(api, code, fight, t, players)
+        boss = next((aid for aid, _ in attacked.most_common()
+                     if aid in npcs and aid in pos and npcs[aid].get("gameID", 0) < HELPER_GAME_ID), None)
         snaps.append({
             "time": mmss(t - fight["startTime"]), "ability": kname, "dead": dead,
-            "hits": hits, "pos": dict(pos),
+            "pos": dict(pos),
             "players": [pid for pid in players if pid in pos],
-            "enemies": [(aid, npc_label(npcs.get(aid, "?")), aid in sources) for aid in pos
-                        if aid not in players and aid in npcs],
+            "enemies": [(aid, "ボス" if aid == boss else npcs[aid]["name"], aid == boss) for aid in pos
+                        if aid in npcs and npcs[aid].get("gameID", 0) < HELPER_GAME_ID
+                        and (aid == boss or npcs[aid]["name"] in MAP_NPC_NAMES)],
         })
     return snaps
 
@@ -397,7 +398,7 @@ def role_color(sub):
 
 def render_snapshot(snap, players):
     """致命打の瞬間の立ち位置を SVG で描く（上が北）。
-    点 = 致命打時点の位置、細線 = 直前3秒の移動、◆黄 = 死因の攻撃の発生源。"""
+    点 = 致命打時点の位置、細線 = 直前3秒の移動、◆ = ボスと鏡。"""
     pos = snap["pos"]
     last = {aid: v[-1] for aid, v in pos.items()}
     shown = snap["players"] + [aid for aid, _, _ in snap["enemies"]]
@@ -416,10 +417,10 @@ def render_snapshot(snap, players):
          f"<line x1='{X(cx):.1f}' y1='0' x2='{X(cx):.1f}' y2='{W}' stroke='#22242e'/>",
          f"<line x1='0' y1='{Y(cy):.1f}' x2='{W}' y2='{Y(cy):.1f}' stroke='#22242e'/>",
          f"<text x='{X(cx) + 4:.1f}' y='14' fill='#6b6b78' font-size='12'>N</text>"]
-    for aid, name, is_src in snap["enemies"]:
+    for aid, name, is_boss in snap["enemies"]:
         _, x, y = last[aid]
-        col = "#f0c060" if is_src else "#6b6b78"
-        g.append(f"<rect x='{X(x) - 5:.1f}' y='{Y(y) - 5:.1f}' width='10' height='10' "
+        col, sz = ("#b48cf2", 14) if is_boss else ("#7fd4f0", 10)
+        g.append(f"<rect x='{X(x) - sz / 2:.1f}' y='{Y(y) - sz / 2:.1f}' width='{sz}' height='{sz}' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='{col}'><title>{esc(name)}</title></rect>")
     for pid in snap["players"]:
         trail = pos[pid]
@@ -441,7 +442,7 @@ def render_snapshot(snap, players):
                  f"font-size='12' font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
     legend = ("<div class='sub'>● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ "
-              f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆黄={esc(snap['ability'])}の発生源 ／ "
+              f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡 ／ "
               "上が北。点にカーソルを合わせると名前と座標</div>")
     return (f"<div class='snap'><div><b>{esc(snap['time'])} {esc(snap['ability'])}</b> の瞬間の立ち位置</div>"
             + "".join(g) + legend + "</div>")
