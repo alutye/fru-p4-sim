@@ -16,6 +16,7 @@ URLに ?fight=12 や #fight=last が付いていればそのプルだけ、
 import base64
 import getpass
 import html
+import math
 import json
 import os
 import re
@@ -53,6 +54,11 @@ POS_TRAIL_MS = 3000
 MAP_NPC_NAMES = {"氷面鏡", "Frozen Mirror"}
 # gameID がこれ以上の NPC はギミック用の見えない補助オブジェクト
 HELPER_GAME_ID = 2000000
+# 誘導者の推定：鏡の扇は「鏡→対象者」を結んだ方向に出る。巻き込み死の死者が全員、
+# 鏡から見て対象者と同じ方向（この角度以内）にいて、対象者が鏡の近く（この距離以内）
+# にいれば、その人を「誘導者の可能性」とする
+BAIT_ANGLE_TOL = 15   # 度
+BAIT_MAX_DIST = 8     # ヤルム
 
 JOBS = {
     "Paladin": "ナイト", "Warrior": "戦士", "DarkKnight": "暗黒", "Gunbreaker": "ガンブレ",
@@ -338,14 +344,50 @@ def build_snapshots(api, code, fight, rows, players, npcs):
             return k not in players and k[0] in npcs and npcs[k[0]].get("gameID", 0) < HELPER_GAME_ID
 
         boss = next((k for k, _ in attacked.most_common() if k in pos and visible_npc(k)), None)
+        enemies = [(k, "ボス" if k == boss else npcs[k[0]]["name"], k == boss) for k in pos
+                   if visible_npc(k) and (k == boss or npcs[k[0]]["name"] in MAP_NPC_NAMES)]
+        mirrors = [k for k, _, is_boss in enemies if not is_boss]
         snaps.append({
             "time": mmss(t - fight["startTime"]), "ability": kname, "dead": dead,
             "pos": dict(pos),
             "players": [pid for pid in players if pid in pos],
-            "enemies": [(k, "ボス" if k == boss else npcs[k[0]]["name"], k == boss) for k in pos
-                        if visible_npc(k) and (k == boss or npcs[k[0]]["name"] in MAP_NPC_NAMES)],
+            "enemies": enemies,
+            "baiter": find_baiter(pos, mirrors, dead, players) if len(dead) >= MASS_DEATH_MIN else None,
         })
     return snaps
+
+
+def bearing(src, dst):
+    """src から dst への方角（度、北=0 時計回り）。座標は y が南向きに増える。"""
+    return math.degrees(math.atan2(dst[0] - src[0], -(dst[1] - src[1]))) % 360
+
+
+def angle_diff(a, b):
+    return abs((a - b + 180) % 360 - 180)
+
+
+def find_baiter(pos, mirrors, dead, players):
+    """鏡→誘導者の延長線上に死者が並んでいる組み合わせを探す。
+    戻り値: {"pid", "mirror", "dev"(最大のずれ角)} または None"""
+    last = {k: v[-1][1:] for k, v in pos.items()}
+    victims = [last[d] for d in dead if d in last]
+    if not victims:
+        return None
+    best = None
+    for m in mirrors:
+        for pid in players:
+            if pid in dead or pid not in last:
+                continue
+            dist = math.dist(last[m], last[pid])
+            if dist > BAIT_MAX_DIST:
+                continue
+            b = bearing(last[m], last[pid])
+            if any(math.dist(last[m], v) < dist for v in victims):
+                continue  # 死者が誘導者より鏡に近い＝延長線上ではない
+            dev = max(angle_diff(b, bearing(last[m], v)) for v in victims)
+            if dev <= BAIT_ANGLE_TOL and (best is None or dev < best["dev"]):
+                best = {"pid": pid, "mirror": m, "dev": dev}
+    return best
 
 
 def summarize(players, pulls):
@@ -365,6 +407,9 @@ def summarize(players, pulls):
             else:
                 stat[d["pid"]]["death"] += 1
                 by_mech[f"{d['phase']}｜{d['ability']}"][d["name"]] += 1
+        for sn in p.get("snaps") or []:
+            if sn.get("baiter"):
+                stat[sn["baiter"]["pid"]]["bait"] += 1
         for b in p["debuffs"]:
             stat[b["pid"]][b["kind"]] += 1
             by_mech[f"{b['phase']}｜{b['cause']}（{b['kind']}）"][b["name"]] += 1
@@ -429,6 +474,16 @@ def render_snapshot(snap, players):
         col, sz = ("#b48cf2", 14) if is_boss else ("#7fd4f0", 10)
         g.append(f"<rect x='{X(x) - sz / 2:.1f}' y='{Y(y) - sz / 2:.1f}' width='{sz}' height='{sz}' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='{col}'><title>{esc(name)}</title></rect>")
+    bt = snap.get("baiter")
+    if bt:
+        # 鏡 → 誘導者 → その延長（一番遠い死者まで）を1本の線で描く
+        mx, my = last[bt["mirror"]][1:]
+        bx, by = last[bt["pid"]][1:]
+        far = max(math.dist((mx, my), last[d][1:]) for d in snap["dead"] if d in last)
+        n = math.dist((mx, my), (bx, by)) or 1
+        ex, ey = mx + (bx - mx) / n * far, my + (by - my) / n * far
+        g.append(f"<line x1='{X(mx):.1f}' y1='{Y(my):.1f}' x2='{X(ex):.1f}' y2='{Y(ey):.1f}' "
+                 f"stroke='#f0c060' stroke-width='2' opacity='.85'/>")
     for pid in snap["players"]:
         trail = pos[pid]
         if len(trail) > 1:
@@ -450,8 +505,14 @@ def render_snapshot(snap, players):
     g.append("</svg>")
     legend = ("<div class='sub'>● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ "
               f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡 ／ "
-              "上が北。点にカーソルを合わせると名前と座標</div>")
-    return (f"<div class='snap'><div><b>{esc(snap['time'])} {esc(snap['ability'])}</b> の瞬間の立ち位置</div>"
+              + ("黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ " if snap.get("baiter") else "")
+              + "上が北。点にカーソルを合わせると名前と座標</div>")
+    bt_txt = ""
+    if bt:
+        a = players[bt["pid"]]
+        bt_txt = (f" ／ 誘導者の可能性：<b class='bad'>{esc(a['name'])}（{esc(JOBS.get(a['subType'], ''))}）</b>"
+                  f"<span class='dim'>（鏡→本人の延長線から死者が最大{bt['dev']:.0f}°以内）</span>")
+    return (f"<div class='snap'><div><b>{esc(snap['time'])} {esc(snap['ability'])}</b> の瞬間の立ち位置{bt_txt}</div>"
             + "".join(g) + legend + "</div>")
 
 
@@ -476,10 +537,10 @@ def render(rep, code, players, pulls):
 
     # 人別
     h.append("<h2>人別まとめ</h2><table><tr><th>プレイヤー</th><th>ジョブ</th><th>最初に死んだ回数</th>"
-             "<th>死亡</th><th>被ダメ上昇</th><th>与ダメ低下</th><th class='dim'>巻き込み死</th>"
+             "<th>死亡</th><th>被ダメ上昇</th><th>与ダメ低下</th><th>誘導者の可能性</th><th class='dim'>巻き込み死</th>"
              "<th class='dim'>全滅時の死亡</th></tr>")
     mx = max([stat[pid]["first"] for pid in order] + [1])
-    for pid in sorted(order, key=lambda x: (-stat[x]["first"], -stat[x]["death"],
+    for pid in sorted(order, key=lambda x: (-stat[x]["first"] - stat[x]["bait"], -stat[x]["death"],
                                              -(stat[x]["被ダメ上昇"] + stat[x]["与ダメ低下"]))):
         s, a = stat[pid], players[pid]
         bar = f"<span class='bar' style='width:{int(60 * s['first'] / mx)}px'></span> " if s["first"] else ""
@@ -488,6 +549,7 @@ def render(rep, code, players, pulls):
                  f"<td class='n {'warn' if s['death'] else 'dim'}'>{s['death']}</td>"
                  f"<td class='n {'warn' if s['被ダメ上昇'] else 'dim'}'>{s['被ダメ上昇']}</td>"
                  f"<td class='n {'warn' if s['与ダメ低下'] else 'dim'}'>{s['与ダメ低下']}</td>"
+                 f"<td class='n {'bad' if s['bait'] else 'dim'}'>{s['bait']}</td>"
                  f"<td class='n dim'>{s['mass']}</td>"
                  f"<td class='n dim'>{s['tail']}</td></tr>")
     h.append("</table>")
@@ -506,8 +568,11 @@ def render(rep, code, players, pulls):
         res = "<span class='kill'>クリア</span>" if p["kill"] else \
             f"<span class='wipe'>全滅</span> {esc(p['last_phase'])} 残り{p['percent']:.1f}%" if p["percent"] is not None else "全滅"
         if real and real[0]["mass"]:
+            bt = next((sn["baiter"] for sn in p.get("snaps") or [] if sn.get("baiter")), None)
             first = (f" ／ 最初の死亡：<b>{real[0]['mass']}人同時</b>（{esc(real[0]['phase'])} {esc(real[0]['ability'])}）"
-                     f"<span class='tag'>巻き込み：誘導・立ち位置ミスの可能性</span>")
+                     + (f" ／ 誘導者の可能性：<b class='bad'>{esc(players[bt['pid']]['name'])}</b>"
+                        f"（{esc(JOBS.get(players[bt['pid']]['subType'], ''))}）" if bt else
+                        "<span class='tag'>巻き込み：誘導・立ち位置ミスの可能性</span>"))
         elif real:
             first = f" ／ 最初の死亡：<b>{esc(real[0]['name'])}</b>（{esc(real[0]['phase'])} {esc(real[0]['ability'])}）"
         else:
@@ -547,11 +612,11 @@ def print_summary(players, pulls):
     stat, _ = summarize(players, pulls)
     rows = [(players[pid]["name"], JOBS.get(players[pid]["subType"], players[pid]["subType"]), s)
             for pid, s in stat.items() if sum(s.values())]
-    rows.sort(key=lambda r: (-r[2]["first"], -r[2]["death"]))
-    print("\n=== 人別まとめ（最初に死んだ回数 / 死亡 / 被ダメ上昇 / 与ダメ低下 / 巻き込み死）===")
+    rows.sort(key=lambda r: (-r[2]["first"] - r[2]["bait"], -r[2]["death"]))
+    print("\n=== 人別まとめ（最初に死んだ回数 / 死亡 / 被ダメ上昇 / 与ダメ低下 / 誘導者の可能性 / 巻き込み死）===")
     for name, job, s in rows:
         print(f"  {name:<20} {job:<6} 先死{s['first']:>3}  死亡{s['death']:>3}  "
-              f"被ダメ{s['被ダメ上昇']:>3}  与ダメ{s['与ダメ低下']:>3}  巻き込み{s['mass']:>3}")
+              f"被ダメ{s['被ダメ上昇']:>3}  与ダメ{s['与ダメ低下']:>3}  誘導{s['bait']:>3}  巻き込み{s['mass']:>3}")
 
 
 def main():
