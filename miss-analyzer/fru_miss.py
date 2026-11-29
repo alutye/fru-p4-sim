@@ -630,15 +630,6 @@ def render_snapshot(snap, players):
         g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='{STRAT_CIRCLE_R * k:.1f}' fill='none' stroke='#fff' stroke-width='1.5' "
                  f"stroke-dasharray='3 3' opacity='.7'><title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
     bt = snap.get("baiter")
-    if bt:
-        # 発生源（鏡・砂時計など）→ 誘導者 → その延長（一番遠い死者まで）を1本の線で描く
-        mx, my = last[bt["src"]][1:]
-        bx, by = last[bt["pid"]][1:]
-        far = max(math.dist((mx, my), last[d][1:]) for d in snap["dead"] if d in last)
-        n = math.dist((mx, my), (bx, by)) or 1
-        ex, ey = mx + (bx - mx) / n * far, my + (by - my) / n * far
-        g.append(f"<line x1='{X(mx):.1f}' y1='{Y(my):.1f}' x2='{X(ex):.1f}' y2='{Y(ey):.1f}' "
-                 f"stroke='#f0c060' stroke-width='2' opacity='.85'/>")
     for pid in snap["players"]:
         a = players[pid]
         job = JOBS.get(a["subType"], a["subType"])
@@ -654,8 +645,6 @@ def render_snapshot(snap, players):
     g.append("</svg>")
     legend = ("<div class='sub'>● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ "
               "◆紫=ボス ◆水色=鏡・砂時計 ／ "
-              + ({"fan": "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ ",
-                  "beam": "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ "}[bt["kind"]] if bt else "")
               + ("点線の〇=野良主流の担当位置（クリアした人の中央値）／ " if exp else "")
               + "上が北。点にカーソルを合わせると名前と座標</div>")
     bt_txt = ""
