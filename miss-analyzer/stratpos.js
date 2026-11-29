@@ -27,6 +27,8 @@ const StratPos = (() => {
     1002253, 1002255, 1004160, 1004161,            // P4 光と闇の竜詩
     1003263, 1003264, 1004174, 1002463, 1004208,   // P4 時間結晶
   ]);
+  const DEATH_PRE_MS = 500, DEATH_POST_MS = 3000;  // stratpos.py の death_near
+  const deathNear = (run, t) => [...run.deaths.values()].some((d) => t - DEATH_PRE_MS <= d && d <= t + DEATH_POST_MS);
   const SIG_LEAD_MS = 500, SIG_MAJ = 0.9, SIG_MIN_N = 5, SIG_PEN = 4.0;
   // デバフの種類：同じデバフでも長さ（秒）で処理が変わるので「gameID@秒」で分ける（stratpos.py の sig_key）
   const sigKey = (e) => (e.duration ? `${e.abilityGameID}@${pyRound(e.duration / 1000)}` : String(e.abilityGameID));
@@ -329,7 +331,8 @@ const StratPos = (() => {
   // 専用の判定（fofCheck など）で見るので、テンプレートとの比較からは外す技（stratpos.py の TEMPLATE_SKIP_IDS）
   const TEMPLATE_SKIP_IDS = new Set([40156, 40142, 40143]);
 
-  function checkRun(templates, run) {
+  // onlyDeaths=true なら、死亡が発生したギミックだけを見る（stratpos.py の check_run の only_deaths）
+  function checkRun(templates, run, onlyDeaths = false) {
     const out = [];
     const occ = new Map(run.occ.map((o) => [`${o.a}:${o.k}`, o.t]));
     const fd = Math.min(Infinity, ...run.deaths.values());
@@ -337,16 +340,18 @@ const StratPos = (() => {
     for (const cp of templates.checkpoints) {
       if (TEMPLATE_SKIP_IDS.has(cp.ability)) continue;  // 専用の判定があるギミック
       const t = occ.get(`${cp.ability}:${cp.occurrence}`);
-      if (t == null || t > fd || seen.some((s) => Math.abs(t - s) <= SAME_MOMENT_MS)) continue;
-      const { pts, pids } = snapshot(run, t);
+      if (t == null || seen.some((s) => Math.abs(t - s) <= SAME_MOMENT_MS)) continue;
+      if (onlyDeaths ? !deathNear(run, t) : t > fd) continue;
+      const ts = onlyDeaths ? t - 1 : t;  // 当たった瞬間に倒れた人も含める
+      const { pts, pids } = snapshot(run, ts);
       if (pts.length < 6) continue;
       seen.push(t);
-      const anc = anchors(run, t);
+      const anc = anchors(run, ts);
       const roles = pids.map((p) => roleType(run.players.get(p).subType));
-      const { best, res, expected } = match(cp, run, t, pts, pids);
+      const { best, res, expected } = match(cp, run, ts, pts, pids);
       const { tp, asg } = best;
       const flags = [];
-      const baits = new Map(rotBaits(cp, run, t, pts).map(([i, spot, dev, lim]) => [i, { spot, dev, lim }]));
+      const baits = new Map(rotBaits(cp, run, ts, pts).map(([i, spot, dev, lim]) => [i, { spot, dev, lim }]));
       asg.forEach((j, i) => {
         if (baits.has(i)) {
           // 回転するオブジェクトの誘導役は、回転方向に合った誘導位置と比べる
@@ -543,5 +548,5 @@ const StratPos = (() => {
     return out;
   }
 
-  return { makeRun, checkRun, expectedAt, fofCheck, ROLE_NAMES };
+  return { makeRun, checkRun, expectedAt, fofCheck, deathNear, ROLE_NAMES };
 })();

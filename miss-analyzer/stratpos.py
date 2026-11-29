@@ -58,6 +58,8 @@ SIG_DEBUFFS = {
     1002253, 1002255, 1004160, 1004161,            # P4 光と闇の竜詩：光の鎖・光の呪縛・巫女の戒め【光】【闇】
     1003263, 1003264, 1004174, 1002463, 1004208,   # P4 時間結晶：聖竜の爪・聖竜の牙・クワイタス・ダークエアロガ・リターン
 }
+DEATH_PRE_MS = 500         # only_deaths：ギミックが当たったこの時間前から
+DEATH_POST_MS = 3000       #   この時間後までに死亡があれば「死亡が発生したギミック」
 SIG_LEAD_MS = 500          # この時間前についていたデバフで見る（解決と同時に消えるデバフのため）
 SIG_MAJ = 0.9              # 担当位置のクリアの人のこの割合以上が持っていた（持っていなかった）デバフを条件にする
 SIG_MIN_N = 5              # デバフの条件を作るのに必要なクリア数
@@ -158,6 +160,10 @@ class Run:
         """t の少し前（SIG_LEAD_MS）についていたギミックのデバフ（種類の文字列の集合）"""
         t -= SIG_LEAD_MS
         return {d for d, t0, t1, _ in self.debuffs.get(pid, ()) if t0 <= t < t1}
+
+    def death_near(self, t):
+        """t のギミックで倒れた人がいるか（当たった少し前から DEATH_POST_MS 後までに死亡）"""
+        return any(t - DEATH_PRE_MS <= d <= t + DEATH_POST_MS for d in self.deaths.values())
 
     def first_death(self):
         return min(self.deaths.values(), default=math.inf)
@@ -478,8 +484,10 @@ def expected_at(templates, run, t):
 TEMPLATE_SKIP_IDS = {40156, 40142, 40143}
 
 
-def check_run(templates, run):
+def check_run(templates, run, only_deaths=False):
     """プル1つをテンプレートと照合する。最初の死亡より後のチェックポイントは見ない。
+    only_deaths=True なら、死亡が発生したギミック（death_near）だけを見る（最初の死亡より後も。
+    倒れた人も含めるため、立ち位置は当たる直前の座標で見る）。
     戻り値: [{"cp", "t", "pids", "pts", "expected"(各人の担当位置 (x, y, 範囲の半径)), "flags": [...],
              "group_flags": [...]（GROUP_MIN 人以上ずれていたときはこちらに入れ、flags は空）}]"""
     out = []
@@ -490,18 +498,21 @@ def check_run(templates, run):
         if cp["ability"] in TEMPLATE_SKIP_IDS:   # 専用の判定があるギミック
             continue
         t = occ.get((cp["ability"], cp["occurrence"]))
-        if t is None or t > fd or any(abs(t - s) <= SAME_MOMENT_MS for s in seen):
+        if t is None or any(abs(t - s) <= SAME_MOMENT_MS for s in seen):
             continue
-        pts, pids = run.snapshot(t)
+        if (not run.death_near(t)) if only_deaths else t > fd:
+            continue
+        ts = t - 1 if only_deaths else t   # 当たった瞬間に倒れた人も含める
+        pts, pids = run.snapshot(ts)
         if len(pts) < 6:
             continue
         seen.append(t)
-        anc = run.anchors(t)
+        anc = run.anchors(ts)
         roles = [role_type(run.players[p]["subType"]) for p in pids]
-        best, res, expected = _match(cp, run, t, pts, pids)
+        best, res, expected = _match(cp, run, ts, pts, pids)
         tp, asg = best["tp"], best["asg"]
         flags = []
-        baits = {i: (spot, dev, lim) for i, spot, dev, lim in _rot_baits(cp, run, t, pts, pids)}
+        baits = {i: (spot, dev, lim) for i, spot, dev, lim in _rot_baits(cp, run, ts, pts, pids)}
         for i, j in enumerate(asg):
             if i in baits:
                 # 回転するオブジェクトの誘導役は、回転方向に合った誘導位置と比べる

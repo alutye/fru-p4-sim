@@ -264,6 +264,21 @@ function floorUrl(fight, t) {
   return FLOOR_BY_PHASE[ph] ? FLOOR_BASE + FLOOR_BY_PHASE[ph] : null;
 }
 // 立ち位置図の背景の床（フィールド中心 x=100, y=100 に合わせて敷く）
+// フィールドマーカー（FF Logs にはマーカーの記録が無いので、いつもの配置を描く。fru_miss.py の WAYMARKS と同じ）
+const WAYMARK_R = 12;
+const WAYMARKS = [["A", 0, "#e04848"], ["B", 90, "#e0c040"], ["C", 180, "#4890e0"], ["D", 270, "#a060e0"],
+  ["1", 45, "#e04848"], ["2", 135, "#e0c040"], ["3", 225, "#4890e0"], ["4", 315, "#a060e0"]];
+function waymarkSvg(X, Y, k) {
+  return WAYMARKS.map(([name, deg, col]) => {
+    const x = 100 + WAYMARK_R * Math.sin(deg * Math.PI / 180), y = 100 - WAYMARK_R * Math.cos(deg * Math.PI / 180);
+    const r = 1.1 * k, cx = Number(X(x)), cy = Number(Y(y));
+    const shape = /[A-D]/.test(name) ? `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r.toFixed(1)}"`
+      : `<rect x="${(cx - r).toFixed(1)}" y="${(cy - r).toFixed(1)}" width="${(2 * r).toFixed(1)}" height="${(2 * r).toFixed(1)}"`;
+    return `${shape} fill="${col}" fill-opacity=".25" stroke="${col}" stroke-width="1.5"/>` +
+      `<text x="${cx.toFixed(1)}" y="${(cy + 4.5).toFixed(1)}" text-anchor="middle" font-size="13" font-weight="700" fill="#fff">${name}</text>`;
+  }).join("");
+}
+
 function floorSvg(url, X, Y, k) {
   if (!url) return "";
   return `<image href="${esc(url)}" x="${X(100 - FLOOR_HALF)}" y="${Y(100 - FLOOR_HALF)}" ` +
@@ -286,7 +301,9 @@ async function checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps = [])
   const events = await fetchAllEvents(code, f);
   const run = StratPos.makeRun(events, real, npcs, f.startTime);
   // テンプレートとの比較に、ギミック別の判定（シンソイルセヴァー）を加えて時刻順に並べる
-  const checks = [...StratPos.checkRun(tm, run), ...StratPos.fofCheck(events, run)].sort((a, b) => a.t - b.t);
+  // 立ち位置ずれは、死亡が発生したギミックだけを見る
+  const checks = [...StratPos.checkRun(tm, run, true), ...StratPos.fofCheck(events, run).filter((r) => StratPos.deathNear(run, r.t))]
+    .sort((a, b) => a.t - b.t);
   for (const s of snaps) {
     const e = StratPos.expectedAt(tm, run, s.t);
     s.expected = e ? new Map([...e].map(([p, v]) => [String(p), v])) : null;
@@ -588,7 +605,7 @@ function renderSnapshot(snap, players) {
   const X = (x) => ((x - cx + half) * k).toFixed(1), Y = (y) => ((y - cy + half) * k).toFixed(1);
   const g = [`<svg viewBox="0 0 ${W} ${W}" class="map" role="img" aria-label="${esc(snap.time)} ${esc(snap.ability)} 時点の立ち位置">`,
     `<rect width="${W}" height="${W}" fill="var(--map-bg)"/>`,
-    floorSvg(snap.floor, X, Y, k),
+    floorSvg(snap.floor, X, Y, k), waymarkSvg(X, Y, k),
     `<circle cx="${X(cx)}" cy="${Y(cy)}" r="${(20 * k).toFixed(1)}" fill="none" stroke="var(--map-line)"/>`,
     `<line x1="${X(cx)}" y1="0" x2="${X(cx)}" y2="${W}" stroke="var(--map-grid)"/>`,
     `<line x1="0" y1="${Y(cy)}" x2="${W}" y2="${Y(cy)}" stroke="var(--map-grid)"/>`,
@@ -628,13 +645,14 @@ function renderSnapshot(snap, players) {
 }
 
 function renderStrat(st, players) {
-  const h = [`<h4>野良主流との比較</h4><p class="sub">最初の死亡までの ${st.checked} か所のギミックで、クリアログの担当位置と比べました。</p>`];
+  const h = [`<h4>野良主流との比較</h4><p class="sub">死亡が発生した ${st.checked} か所のギミックで、クリアログの担当位置と比べました。</p>`];
   for (const g of st.groups) {
     const why = g.role >= g.n / 2 ? "担当（タンク・ヒーラー／DPS）の配置が逆"
       : g.debuff >= g.n / 2 ? "デバフごとの担当の配置が違う" : "全体の位置が大きく違う";
     h.push(`<p class="sub"><span class="tag">全体</span> ${g.time} ${esc(g.mech)}：${g.n}人がクリアログと違う位置` +
       `（${why}。方式の違いか全体の崩れの可能性があるため、個人のずれには数えていません）</p>`);
   }
+  if (!st.checked) { h.push(`<p class="sub">死亡が発生したギミックに、比べられるもの（学習済みのギミック）はありませんでした。</p>`); return h.join(""); }
   if (!st.rows.length) { h.push(`<p class="sub">個人の大きな立ち位置のずれはありませんでした。</p>`); return h.join(""); }
   h.push(`<div class="scroll"><table><thead><tr><th>時間</th><th>フェーズ</th><th>ギミック</th><th>プレイヤー</th><th>内容</th></tr></thead><tbody>`);
   for (const r of st.rows) {
@@ -663,7 +681,7 @@ function renderStratMap(r, players) {
   const X = (x) => ((x - cx + half) * k).toFixed(1), Y = (y) => ((y - cy + half) * k).toFixed(1);
   const g = [`<svg viewBox="0 0 ${W} ${W}" class="map" role="img" aria-label="${esc(r.time)} ${esc(r.mech)} の立ち位置">`,
     `<rect width="${W}" height="${W}" fill="var(--map-bg)"/>`,
-    floorSvg(r.floor, X, Y, k),
+    floorSvg(r.floor, X, Y, k), waymarkSvg(X, Y, k),
     `<circle cx="${X(cx)}" cy="${Y(cy)}" r="${(20 * k).toFixed(1)}" fill="none" stroke="var(--map-line)"/>`,
     `<line x1="${X(cx)}" y1="0" x2="${X(cx)}" y2="${W}" stroke="var(--map-grid)"/>`,
     `<line x1="0" y1="${Y(cy)}" x2="${W}" y2="${Y(cy)}" stroke="var(--map-grid)"/>`,
