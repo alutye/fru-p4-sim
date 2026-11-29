@@ -44,6 +44,9 @@ MISTAKE_DEBUFFS = {
 
 # 全滅確定後の巻き込まれ死を区別するための閾値
 WIPE_TAIL_MS = 5000  # 全滅プルの終了5秒以内の死亡は「全滅時」扱い
+# 同じ攻撃でこの時間内に2人以上死んだら「巻き込み」（誘導ミス等、原因が別の人の可能性）
+MASS_DEATH_MS = 2000
+MASS_DEATH_MIN = 2
 
 JOBS = {
     "Paladin": "ナイト", "Warrior": "戦士", "DarkKnight": "暗黒", "Gunbreaker": "ガンブレ",
@@ -220,7 +223,7 @@ def analyze(api, code, fight_sel, cfg):
                 kid = last_hits[-1].get("abilityGameID")
             killer = abil.get(kid, "不明") if kid else "不明（デバフ/即死など）"
             death_rows.append({
-                "n": n, "pid": d["targetID"], "name": pname(d["targetID"]),
+                "n": n, "pid": d["targetID"], "name": pname(d["targetID"]), "ts": ts,
                 "time": mmss(ts - f["startTime"]), "phase": phase_at(f, ts),
                 "ability": killer,
                 "wipe_tail": (not f["kill"]) and f["endTime"] - ts <= WIPE_TAIL_MS,
@@ -228,7 +231,9 @@ def analyze(api, code, fight_sel, cfg):
                           "amount": h.get("amount", 0) + h.get("absorbed", 0),
                           "overkill": h.get("overkill", 0),
                           "time": mmss(h["timestamp"] - f["startTime"])} for h in last_hits],
+                "mass": 0,
             })
+        mark_mass_deaths(death_rows)
 
         debuff_rows = []
         for e in sorted(debuffs, key=lambda e: e["timestamp"]):
@@ -256,16 +261,31 @@ def analyze(api, code, fight_sel, cfg):
     return rep, players, pulls
 
 
+def mark_mass_deaths(rows):
+    """同じ死因で短時間に複数人が死んだ死亡に、その人数を "mass" として付ける。
+    扇・直線の誘導ミスや塔の踏み忘れなど、死んだ本人ではなく別の人が原因のことが多い。"""
+    real = [d for d in rows if not d["wipe_tail"] and not d["ability"].startswith("不明")]
+    for d in real:
+        group = [x for x in real if x["ability"] == d["ability"]
+                 and abs(x["ts"] - d["ts"]) <= MASS_DEATH_MS]
+        if len(group) >= MASS_DEATH_MIN:
+            d["mass"] = len(group)
+
+
 def summarize(players, pulls):
     stat = {pid: Counter() for pid in players}
     by_mech = defaultdict(Counter)
     for p in pulls:
         real = [d for d in p["deaths"] if not d["wipe_tail"]]
-        if real:
+        # 最初の死亡が巻き込み（同時多数死）なら、その人のミスとは数えない
+        if real and not real[0]["mass"]:
             stat[real[0]["pid"]]["first"] += 1
         for d in p["deaths"]:
             if d["wipe_tail"]:
                 stat[d["pid"]]["tail"] += 1
+            elif d["mass"]:
+                stat[d["pid"]]["mass"] += 1
+                by_mech[f"{d['phase']}｜{d['ability']}（同時死・巻き込み）"][d["name"]] += 1
             else:
                 stat[d["pid"]]["death"] += 1
                 by_mech[f"{d['phase']}｜{d['ability']}"][d["name"]] += 1
@@ -313,11 +333,14 @@ def render(rep, code, players, pulls):
     h.append(f"<h1>ミス解析：{esc(rep['title'])}</h1>")
     h.append(f"<div class='sub'>{len(pulls)} プル（クリア {kills}）・"
              f"<a href='{SITE}/reports/{code}' target='_blank'>FF Logsで開く</a>・"
-             f"全滅確定後{WIPE_TAIL_MS // 1000}秒以内の死亡は「全滅時」として別集計</div>")
+             f"全滅確定後{WIPE_TAIL_MS // 1000}秒以内の死亡は「全滅時」、"
+             f"同じ攻撃で{MASS_DEATH_MS // 1000}秒以内に{MASS_DEATH_MIN}人以上死んだものは"
+             f"「巻き込み死」（誘導ミス等、原因が別の人の可能性）として別集計</div>")
 
     # 人別
     h.append("<h2>人別まとめ</h2><table><tr><th>プレイヤー</th><th>ジョブ</th><th>最初に死んだ回数</th>"
-             "<th>死亡</th><th>被ダメ上昇</th><th>与ダメ低下</th><th class='dim'>全滅時の死亡</th></tr>")
+             "<th>死亡</th><th>被ダメ上昇</th><th>与ダメ低下</th><th class='dim'>巻き込み死</th>"
+             "<th class='dim'>全滅時の死亡</th></tr>")
     mx = max([stat[pid]["first"] for pid in order] + [1])
     for pid in sorted(order, key=lambda x: (-stat[x]["first"], -stat[x]["death"],
                                              -(stat[x]["被ダメ上昇"] + stat[x]["与ダメ低下"]))):
@@ -328,6 +351,7 @@ def render(rep, code, players, pulls):
                  f"<td class='n {'warn' if s['death'] else 'dim'}'>{s['death']}</td>"
                  f"<td class='n {'warn' if s['被ダメ上昇'] else 'dim'}'>{s['被ダメ上昇']}</td>"
                  f"<td class='n {'warn' if s['与ダメ低下'] else 'dim'}'>{s['与ダメ低下']}</td>"
+                 f"<td class='n dim'>{s['mass']}</td>"
                  f"<td class='n dim'>{s['tail']}</td></tr>")
     h.append("</table>")
 
@@ -344,7 +368,13 @@ def render(rep, code, players, pulls):
         real = [d for d in p["deaths"] if not d["wipe_tail"]]
         res = "<span class='kill'>クリア</span>" if p["kill"] else \
             f"<span class='wipe'>全滅</span> {esc(p['last_phase'])} 残り{p['percent']:.1f}%" if p["percent"] is not None else "全滅"
-        first = f" ／ 最初の死亡：<b>{esc(real[0]['name'])}</b>（{esc(real[0]['phase'])} {esc(real[0]['ability'])}）" if real else ""
+        if real and real[0]["mass"]:
+            first = (f" ／ 最初の死亡：<b>{real[0]['mass']}人同時</b>（{esc(real[0]['phase'])} {esc(real[0]['ability'])}）"
+                     f"<span class='tag'>巻き込み：誘導・立ち位置ミスの可能性</span>")
+        elif real:
+            first = f" ／ 最初の死亡：<b>{esc(real[0]['name'])}</b>（{esc(real[0]['phase'])} {esc(real[0]['ability'])}）"
+        else:
+            first = ""
         h.append(f"<details><summary>#{p['id']} {res}（{p['duration']}）{first}</summary>")
         h.append(f"<div class='sub'><a href='{p['link']}' target='_blank'>このプルをFF Logsで見る</a></div>")
         if p["deaths"]:
@@ -354,7 +384,8 @@ def render(rep, code, players, pulls):
                                    + (f" <span class='bad'>(超過{x['overkill']:,})</span>" if x["overkill"] else "")
                                    for x in d["hits"]) or "<span class='dim'>なし</span>"
                 cls = "dim" if d["wipe_tail"] else ""
-                tag = "<span class='tag'>全滅時</span>" if d["wipe_tail"] else ""
+                tag = "<span class='tag'>全滅時</span>" if d["wipe_tail"] else \
+                    (f"<span class='tag'>巻き込み（{d['mass']}人同時）</span>" if d["mass"] else "")
                 h.append(f"<tr class='{cls}'><td class='n'>{d['n']}</td><td>{d['time']}</td><td>{esc(d['phase'])}</td>"
                          f"<td>{esc(d['name'])}{tag}</td><td>{esc(d['ability'])}</td><td>{hits}</td></tr>")
             h.append("</table>")
@@ -378,10 +409,10 @@ def print_summary(players, pulls):
     rows = [(players[pid]["name"], JOBS.get(players[pid]["subType"], players[pid]["subType"]), s)
             for pid, s in stat.items() if sum(s.values())]
     rows.sort(key=lambda r: (-r[2]["first"], -r[2]["death"]))
-    print("\n=== 人別まとめ（最初に死んだ回数 / 死亡 / 被ダメ上昇 / 与ダメ低下）===")
+    print("\n=== 人別まとめ（最初に死んだ回数 / 死亡 / 被ダメ上昇 / 与ダメ低下 / 巻き込み死）===")
     for name, job, s in rows:
         print(f"  {name:<20} {job:<6} 先死{s['first']:>3}  死亡{s['death']:>3}  "
-              f"被ダメ{s['被ダメ上昇']:>3}  与ダメ{s['与ダメ低下']:>3}")
+              f"被ダメ{s['被ダメ上昇']:>3}  与ダメ{s['与ダメ低下']:>3}  巻き込み{s['mass']:>3}")
 
 
 def main():
