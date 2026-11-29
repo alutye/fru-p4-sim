@@ -416,11 +416,16 @@ def render_snapshot(snap, players):
          f"<line x1='{X(cx):.1f}' y1='0' x2='{X(cx):.1f}' y2='{W}' stroke='#22242e'/>",
          f"<line x1='0' y1='{Y(cy):.1f}' x2='{W}' y2='{Y(cy):.1f}' stroke='#22242e'/>",
          f"<text x='{X(cx) + 4:.1f}' y='14' fill='#6b6b78' font-size='12'>N</text>"]
+    # 死因の攻撃の発生源 → 当たった人を破線で結ぶ
+    targets = defaultdict(set)
     for sid, tid in snap["hits"]:
         if sid in last and tid in last:
-            g.append(f"<line x1='{X(last[sid][1]):.1f}' y1='{Y(last[sid][2]):.1f}' "
-                     f"x2='{X(last[tid][1]):.1f}' y2='{Y(last[tid][2]):.1f}' "
-                     f"stroke='#f0c060' stroke-width='1' stroke-dasharray='4 3' opacity='.55'/>")
+            targets[sid].add(tid)
+    for sid, tids in targets.items():
+        sx, sy = X(last[sid][1]), Y(last[sid][2])
+        for t in tids:
+            g.append(f"<line x1='{sx:.1f}' y1='{sy:.1f}' x2='{X(last[t][1]):.1f}' y2='{Y(last[t][2]):.1f}' "
+                     f"stroke='#f0c060' stroke-width='1' stroke-dasharray='4 3' opacity='.4'/>")
     placed = []
 
     def label_y(x, y):
@@ -439,29 +444,27 @@ def render_snapshot(snap, players):
             g.append(f"<text x='{X(x) + 8:.1f}' y='{label_y(X(x) + 8, Y(y) + 4):.1f}' fill='{col}' "
                      f"font-size='11'>{esc(name)}</text>")
     for pid in snap["players"]:
-        a = players[pid]
-        col = role_color(a["subType"])
         trail = pos[pid]
         if len(trail) > 1:
             pts = " ".join(f"{X(x):.1f},{Y(y):.1f}" for _, x, y in trail)
-            g.append(f"<polyline points='{pts}' fill='none' stroke='{col}' stroke-width='1.5' opacity='.45'/>")
-        _, x, y = trail[-1]
+            g.append(f"<polyline points='{pts}' fill='none' stroke='{role_color(players[pid]['subType'])}' "
+                     f"stroke-width='1.5' opacity='.45'/>")
+    for pid in snap["players"]:
+        a = players[pid]
+        job = JOBS.get(a["subType"], a["subType"])
+        _, x, y = pos[pid][-1]
         dead = pid in snap["dead"]
-        g.append(f"<circle cx='{X(x):.1f}' cy='{Y(y):.1f}' r='7' fill='{col}' "
-                 f"stroke='{'#ff7a85' if dead else '#101116'}' stroke-width='{3 if dead else 1.5}'>"
-                 f"<title>{esc(a['name'])}（{esc(JOBS.get(a['subType'], a['subType']))}）"
-                 f" x={x:.1f} y={y:.1f}</title></circle>")
-        label = JOBS.get(a["subType"], a["subType"]) + ("✕" if dead else "")
-        ly = label_y(X(x) + 10, Y(y) + 4)
-        if ly != Y(y) + 4:  # ずらしたラベルは点から引き出し線を引く
-            g.append(f"<line x1='{X(x):.1f}' y1='{Y(y):.1f}' x2='{X(x) + 10:.1f}' y2='{ly - 4:.1f}' "
-                     f"stroke='#8a8a96' stroke-width='.8'/>")
-        g.append(f"<text x='{X(x) + 12:.1f}' y='{ly:.1f}' fill='{'#ff9aa2' if dead else '#c8c8d0'}' "
-                 f"font-size='12' font-weight='{700 if dead else 400}'>{esc(label)}</text>")
+        g.append(f"<g><title>{esc(a['name'])}（{esc(job)}）{'・死亡' if dead else ''} x={x:.1f} y={y:.1f}</title>"
+                 + (f"<circle cx='{X(x):.1f}' cy='{Y(y):.1f}' r='13.5' fill='none' stroke='#ff3b4e' "
+                    f"stroke-width='2.5'/>" if dead else "")
+                 + f"<circle cx='{X(x):.1f}' cy='{Y(y):.1f}' r='10' fill='{role_color(a['subType'])}' "
+                 f"stroke='#101116' stroke-width='1.5'/>"
+                 f"<text x='{X(x):.1f}' y='{Y(y) + 4.5:.1f}' text-anchor='middle' fill='#fff' "
+                 f"font-size='12' font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
-    legend = ("<div class='sub'>● 青=タンク 緑=ヒーラー 赤=DPS ／ 赤枠・✕=この攻撃で死亡 ／ "
-              f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆黄={esc(snap['ability'])}の発生源、"
-              "破線=それが当たった人 ／ 上が北。点にカーソルを合わせると名前と座標</div>")
+    legend = ("<div class='sub'>● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ "
+              f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆黄={esc(snap['ability'])}の発生源、破線=当たった人 ／ "
+              "上が北。点にカーソルを合わせると名前と座標</div>")
     return (f"<div class='snap'><div><b>{esc(snap['time'])} {esc(snap['ability'])}</b> の瞬間の立ち位置</div>"
             + "".join(g) + legend + "</div>")
 
