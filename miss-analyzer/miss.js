@@ -157,6 +157,52 @@ query($code:String!,$f:[Int]!,$s:Float!,$e:Float!){
   events(fightIDs:$f,hostilityType:Friendlies,startTime:$s,endTime:$e,limit:10000,includeResources:true){
     data }}}}`;
 
+// 立ち位置チェック用：プル全体のイベントを座標つきで取得
+const ALL_EVENTS_Q = `
+query($code:String!,$f:[Int]!,$s:Float!,$e:Float!){ reportData{ report(code:$code){
+  events(fightIDs:$f,startTime:$s,endTime:$e,limit:10000,includeResources:true){ data nextPageTimestamp }}}}`;
+async function fetchAllEvents(code, fight) {
+  const out = [];
+  let start = fight.startTime;
+  while (start != null) {
+    const ev = (await gql(ALL_EVENTS_Q, { code, f: [fight.id], s: start, e: fight.endTime })).reportData.report.events;
+    out.push(...ev.data);
+    start = ev.nextPageTimestamp;
+  }
+  return out;
+}
+
+// 野良主流の立ち位置テンプレート（strat_learn.py で作る）。無ければ立ち位置チェックはしない
+const STRAT_MAP_MAX = 6;
+let stratTemplates;
+async function loadStrat() {
+  if (stratTemplates === undefined) {
+    try {
+      const r = await fetch("strat_templates.json", { cache: "no-cache" });
+      stratTemplates = r.ok ? await r.json() : null;
+    } catch { stratTemplates = null; }
+  }
+  return stratTemplates;
+}
+
+async function checkStrat(code, f, tm, players, npcs, abil, phaseAt) {
+  const real = new Map([...players].filter(([, a]) => a.subType !== "LimitBreak" && a.subType !== "Unknown"));
+  const run = StratPos.makeRun(await fetchAllEvents(code, f), real, npcs, f.startTime);
+  const checks = StratPos.checkRun(tm, run);
+  const rows = [];
+  for (const r of checks) {
+    r.mech = `${abil.get(r.cp.ability) || r.cp.name}#${r.cp.occurrence}`;
+    r.time = mmss(r.t - f.startTime);
+    for (const fl of r.flags) {
+      rows.push({ pid: fl.pid, name: players.get(fl.pid).name, time: r.time, phase: phaseAt(f, r.t), mech: r.mech,
+        kind: fl.kind, dev: fl.dev, lim: fl.lim, slotRole: fl.slotRole, type: r.type });
+    }
+  }
+  const groups = checks.filter((r) => r.groupFlags.length).map((r) => ({ time: r.time, phase: phaseAt(f, r.t), mech: r.mech,
+    n: r.groupFlags.length, role: r.groupFlags.filter((x) => x.kind === "role").length }));
+  return { checked: checks.length, rows, groups, snaps: checks.filter((r) => r.flags.length).slice(0, STRAT_MAP_MAX) };
+}
+
 async function fetchEvents(code, fight, dataType) {
   const out = [];
   let start = fight.startTime;
@@ -275,10 +321,16 @@ async function analyze(code, fightSel) {
     }
 
     const snaps = await buildSnapshots(code, f, deathRows, players, npcs);
+    const tm = await loadStrat();
+    let strat = null;
+    if (tm && tm.encounterID === f.encounterID) {
+      status(`プル #${f.id} の立ち位置を野良主流と比較中…（${i + 1}/${fights.length}）`);
+      strat = await checkStrat(code, f, tm, players, npcs, abil, phaseAt);
+    }
     pulls.push({
       id: f.id, kill: f.kill, percent: f.fightPercentage, duration: mmss(f.endTime - f.startTime),
       lastPhase: (phaseNames[f.encounterID] || {})[f.lastPhase] || "",
-      deaths: deathRows, debuffs: debuffRows, snaps,
+      deaths: deathRows, debuffs: debuffRows, snaps, strat,
       link: `${SITE}/reports/${code}?fight=${f.id}&type=deaths`,
     });
   }
@@ -410,6 +462,7 @@ function summarize(players, pulls) {
       else { inc(d.pid, "death"); mech(`${d.phase}｜${d.ability}`, d.name); }
     }
     for (const s of p.snaps) if (s.baiter) inc(s.baiter.pid, "bait");
+    for (const r of (p.strat || {}).rows || []) { inc(r.pid, "strat"); mech(`${r.phase}｜${r.mech}（立ち位置ずれ）`, r.name); }
     for (const b of p.debuffs) { inc(b.pid, b.kind); mech(`${b.phase}｜${b.cause}（${b.kind}）`, b.name); }
   }
   return { stat, byMech };
@@ -476,6 +529,65 @@ function renderSnapshot(snap, players) {
     "上が北。点に触れると名前と座標</p></div>";
 }
 
+function renderStrat(st, players) {
+  const h = [`<h4>野良主流との比較</h4><p class="sub">最初の死亡までの ${st.checked} か所のギミックで、クリアログの担当位置と比べました。</p>`];
+  for (const g of st.groups) {
+    const why = g.role >= g.n / 2 ? "担当（タンク・ヒーラー／DPS）の配置が逆" : "全体の位置が大きく違う";
+    h.push(`<p class="sub"><span class="tag">全体</span> ${g.time} ${esc(g.mech)}：${g.n}人がクリアログと違う位置` +
+      `（${why}。方式の違いか全体の崩れの可能性があるため、個人のずれには数えていません）</p>`);
+  }
+  if (!st.rows.length) { h.push(`<p class="sub">個人の大きな立ち位置のずれはありませんでした。</p>`); return h.join(""); }
+  h.push(`<div class="scroll"><table><thead><tr><th>時間</th><th>フェーズ</th><th>ギミック</th><th>プレイヤー</th><th>内容</th></tr></thead><tbody>`);
+  for (const r of st.rows) {
+    const a = players.get(r.pid);
+    const what = r.kind === "pos" ? `担当位置から ${r.dev.toFixed(1)} ヤルム（クリアでは ${r.lim.toFixed(1)} 以内）`
+      : `普段は${StratPos.ROLE_NAMES[r.slotRole]}が立つ位置にいた（担当違いの可能性）`;
+    h.push(`<tr><td>${r.time}</td><td>${esc(r.phase)}</td><td>${esc(r.mech)}</td><td>${esc(a.name)}（${esc(job(a.subType))}）</td><td>${what}</td></tr>`);
+  }
+  h.push("</tbody></table></div>");
+  for (const r of st.snaps) h.push(renderStratMap(r, players));
+  return h.join("");
+}
+
+// 立ち位置ずれの図：点=実際の位置、白い輪=クリアログでの担当位置（ずれた人だけ）
+function renderStratMap(r, players) {
+  const flagged = new Set(r.flags.map((f) => f.pid));
+  const pts = new Map(r.pids.map((p, i) => [p, r.pts[i]]));
+  const exp = new Map(r.pids.map((p, i) => [p, r.expected[i]]));
+  const anc = Object.values(r.anchors).flat();
+  const allp = [...pts.values(), ...[...flagged].map((p) => exp.get(p)), ...anc];
+  const cx = 100, cy = 100;
+  const half = Math.max(20, ...allp.map(([x, y]) => Math.max(Math.abs(x - cx), Math.abs(y - cy)) + 3));
+  const W = 360, k = W / (2 * half);
+  const X = (x) => ((x - cx + half) * k).toFixed(1), Y = (y) => ((y - cy + half) * k).toFixed(1);
+  const g = [`<svg viewBox="0 0 ${W} ${W}" class="map" role="img" aria-label="${esc(r.time)} ${esc(r.mech)} の立ち位置">`,
+    `<rect width="${W}" height="${W}" fill="var(--map-bg)"/>`,
+    `<circle cx="${X(cx)}" cy="${Y(cy)}" r="${(20 * k).toFixed(1)}" fill="none" stroke="var(--map-line)"/>`,
+    `<line x1="${X(cx)}" y1="0" x2="${X(cx)}" y2="${W}" stroke="var(--map-grid)"/>`,
+    `<line x1="0" y1="${Y(cy)}" x2="${W}" y2="${Y(cy)}" stroke="var(--map-grid)"/>`,
+    `<text x="${(+X(cx) + 4).toFixed(1)}" y="14" fill="var(--muted)" font-size="12">N</text>`];
+  for (const [x, y] of anc) {
+    g.push(`<rect x="${(+X(x) - 5).toFixed(1)}" y="${(+Y(y) - 5).toFixed(1)}" width="10" height="10" ` +
+      `transform="rotate(45 ${X(x)} ${Y(y)})" fill="var(--mirror)" opacity=".8"/>`);
+  }
+  for (const pid of flagged) {
+    const [x, y] = pts.get(pid), [ex, ey] = exp.get(pid);
+    g.push(`<line x1="${X(x)}" y1="${Y(y)}" x2="${X(ex)}" y2="${Y(ey)}" stroke="var(--bait)" stroke-width="1.5"/>` +
+      `<circle cx="${X(ex)}" cy="${Y(ey)}" r="10" fill="none" stroke="#fff" stroke-width="2"><title>${esc(players.get(pid).name)} の担当位置（クリアログ）</title></circle>`);
+  }
+  for (const [pid, [x, y]] of pts) {
+    const a = players.get(pid), j = job(a.subType);
+    g.push(`<g><title>${esc(a.name)}（${esc(j)}） x=${x.toFixed(1)} y=${y.toFixed(1)}</title>` +
+      (flagged.has(pid) ? `<circle cx="${X(x)}" cy="${Y(y)}" r="13.5" fill="none" stroke="var(--bait)" stroke-width="2.5"/>` : "") +
+      `<circle cx="${X(x)}" cy="${Y(y)}" r="10" fill="${roleColor(a.subType)}" stroke="var(--map-bg)" stroke-width="1.5"/>` +
+      `<text x="${X(x)}" y="${(+Y(y) + 4.5).toFixed(1)}" text-anchor="middle" fill="#fff" font-size="12" font-weight="700">${esc(j.slice(0, 1))}</text></g>`);
+  }
+  g.push("</svg>");
+  const names = [...flagged].map((p) => esc(players.get(p).name)).join("、");
+  return `<div class="snap"><div><b>${esc(r.time)} ${esc(r.mech)}</b>（型${r.type}） ずれ：${names}</div>${g.join("")}` +
+    `<p class="sub">● 実際の位置（黄色の輪=ずれた人）／ 白い輪=クリアログでの担当位置 ／ ◆ ギミックのオブジェクト ／ 上が北</p></div>`;
+}
+
 function render({ rep, players, pulls }, code) {
   const { stat, byMech } = summarize(players, pulls);
   const S = (pid, k) => stat.get(String(pid))[k] || 0;
@@ -483,9 +595,10 @@ function render({ rep, players, pulls }, code) {
     const ra = ROLE_ORDER.indexOf(players.get(a).subType), rb = ROLE_ORDER.indexOf(players.get(b).subType);
     return (ra < 0 ? 99 : ra) - (rb < 0 ? 99 : rb) || players.get(a).name.localeCompare(players.get(b).name);
   });
-  const active = new Set([...pulls.flatMap((p) => p.deaths.map((d) => d.pid)), ...pulls.flatMap((p) => p.debuffs.map((b) => b.pid))]);
+  const active = new Set([...pulls.flatMap((p) => p.deaths.map((d) => d.pid)), ...pulls.flatMap((p) => p.debuffs.map((b) => b.pid)),
+    ...pulls.flatMap((p) => ((p.strat || {}).rows || []).map((r) => r.pid))]);
   order = order.filter((pid) => active.has(pid) || players.size <= 8);
-  order.sort((a, b) => (S(b, "first") + S(b, "bait")) - (S(a, "first") + S(a, "bait")) || S(b, "death") - S(a, "death") ||
+  order.sort((a, b) => (S(b, "first") + S(b, "bait")) - (S(a, "first") + S(a, "bait")) || S(b, "death") - S(a, "death") || S(b, "strat") - S(a, "strat") ||
     (S(b, "被ダメ上昇") + S(b, "与ダメ低下")) - (S(a, "被ダメ上昇") + S(a, "与ダメ低下")));
   const kills = pulls.filter((p) => p.kill).length;
   const cell = (v, cls) => `<td class="n ${v ? cls : "muted"}">${v}</td>`;
@@ -496,11 +609,11 @@ function render({ rep, players, pulls }, code) {
     `誘導ビームの延長線上で死んだ人も巻き込み死に数え、ビームを誘導した人を「誘導者の可能性」に出す</p>`];
 
   h.push(`<h3>人別まとめ</h3><div class="scroll"><table><thead><tr><th>プレイヤー</th><th>ジョブ</th><th>最初に死んだ回数</th><th>死亡</th>` +
-    `<th>被ダメ上昇</th><th>与ダメ低下</th><th>誘導者の可能性</th><th class="muted">巻き込み死</th><th class="muted">全滅時の死亡</th></tr></thead><tbody>`);
+    `<th>被ダメ上昇</th><th>与ダメ低下</th><th>誘導者の可能性</th><th>立ち位置ずれ</th><th class="muted">巻き込み死</th><th class="muted">全滅時の死亡</th></tr></thead><tbody>`);
   for (const pid of order) {
     const a = players.get(pid);
     h.push(`<tr><td>${esc(a.name)}</td><td>${esc(job(a.subType))}</td>${cell(S(pid, "first"), "bad")}${cell(S(pid, "death"), "warn")}` +
-      `${cell(S(pid, "被ダメ上昇"), "warn")}${cell(S(pid, "与ダメ低下"), "warn")}${cell(S(pid, "bait"), "bad")}` +
+      `${cell(S(pid, "被ダメ上昇"), "warn")}${cell(S(pid, "与ダメ低下"), "warn")}${cell(S(pid, "bait"), "bad")}${cell(S(pid, "strat"), "warn")}` +
       `<td class="n muted">${S(pid, "mass")}</td><td class="n muted">${S(pid, "tail")}</td></tr>`);
   }
   h.push("</tbody></table></div>");
@@ -532,6 +645,11 @@ function render({ rep, players, pulls }, code) {
     } else if (real.length) {
       first = ` ／ 最初の死亡：<b>${esc(real[0].name)}</b>（${esc(real[0].phase)} ${esc(real[0].ability)}）`;
     }
+    if (p.strat && p.strat.rows.length) {
+      const c = new Map();
+      for (const r of p.strat.rows) c.set(r.name, (c.get(r.name) || 0) + 1);
+      first += " ／ 立ち位置ずれ：" + [...c].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([n, k]) => `${esc(n)}×${k}`).join("、");
+    }
     h.push(`<details${pulls.length === 1 ? " open" : ""}><summary>#${p.id} ${res}（${p.duration}）${first}</summary>`);
     h.push(`<p class="sub"><a href="${p.link}" target="_blank" rel="noopener">このプルをFF Logsで見る</a></p>`);
     for (const s of p.snaps) h.push(renderSnapshot(s, players));
@@ -553,6 +671,7 @@ function render({ rep, players, pulls }, code) {
       h.push("</tbody></table></div>");
     }
     if (!p.deaths.length && !p.debuffs.length) h.push(`<p class="sub">死亡・ミスデバフなし</p>`);
+    if (p.strat) h.push(renderStrat(p.strat, players));
     h.push("</details>");
   }
   h.push(`<p class="sub">※ 死亡と「被ダメージ上昇」「ダメージ低下」から機械的に判定しています。処理上わざと付くデバフや、` +

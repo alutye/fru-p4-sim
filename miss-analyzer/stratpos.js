@@ -1,0 +1,254 @@
+// 野良主流の立ち位置チェック（照合のみ）。stratpos.py の check_run と同じ判定。
+// テンプレート（strat_templates.json）は strat_learn.py でクリアログから作る。
+"use strict";
+
+const StratPos = (() => {
+  const HELPER_GAME_ID = 2000000;
+  const OCC_GAP_MS = 1500;
+  const FIT_ROT_STEP = 15;
+  const TRUNC = 6.0;
+  const ANCHOR_W = 3.0;
+  const ANCHOR_AGE_MS = 2500;
+  const POS_MAX_AGE_MS = 3000;
+  const MIN_DEV = 3.0;
+  const SPREAD_K = 1.5;
+  const ROLE_MAJ = 0.85;
+  const ROLE_PEN = 4.0;
+  const GROUP_MIN = 4;   // 1か所でこの人数以上ずれていたら「パーティ全体の配置が違う」として個人に数えない
+  const CENTER = [100, 100];
+  const TANKS = new Set(["Paladin", "Warrior", "DarkKnight", "Gunbreaker"]);
+  const HEALERS = new Set(["WhiteMage", "Scholar", "Astrologian", "Sage"]);
+  const ROLE_NAMES = { T: "タンク", H: "ヒーラー", D: "DPS" };
+  const roleType = (sub) => (TANKS.has(sub) ? "T" : HEALERS.has(sub) ? "H" : "D");
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+
+  // ---------------------------------------------------------------- イベントから座標などを取り出す
+  function makeRun(events, players, npcs, start) {
+    const tracks = new Map(), ntracks = new Map(), occ = [], deaths = new Map();
+    const last = new Map(), cnt = new Map();
+    const push = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
+    for (const e of events) {
+      for (const side of ["source", "target"]) {
+        const r = e[side + "Resources"], i = e[side + "ID"];
+        if (!r || !("x" in r)) continue;
+        if (players.has(i)) push(tracks, i, [e.timestamp, r.x / 100, r.y / 100]);
+        else if (npcs.has(i) && (npcs.get(i).gameID || 0) < HELPER_GAME_ID) {
+          push(ntracks, `${npcs.get(i).gameID}:${i}:${e[side + "Instance"] || 1}`, [e.timestamp, r.x / 100, r.y / 100]);
+        }
+      }
+      if (e.type === "death" && players.has(e.targetID) && !deaths.has(e.targetID)) deaths.set(e.targetID, e.timestamp);
+      if (e.type === "damage" && players.has(e.targetID) && !players.has(e.sourceID)) {
+        const a = e.abilityGameID;
+        if (a == null || a >= 500000) continue;
+        if (last.has(a) && e.timestamp - last.get(a) <= OCC_GAP_MS) { last.set(a, e.timestamp); continue; }
+        last.set(a, e.timestamp);
+        cnt.set(a, (cnt.get(a) || 0) + 1);
+        occ.push({ a, k: cnt.get(a), t: e.timestamp });
+      }
+    }
+    // 同じ時刻のサンプルは x, y の順に並べる（stratpos.py の tuple の並べ替えと同じ結果にする）
+    for (const v of [...tracks.values(), ...ntracks.values()]) v.sort((x, y) => x[0] - y[0] || x[1] - y[1] || x[2] - y[2]);
+    return { players, tracks, ntracks, occ, deaths, start };
+  }
+
+  function posAt(tr, t) {
+    let lo = 0, hi = tr.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (tr[m][0] <= t) lo = m + 1; else hi = m; }
+    if (lo === 0) return null;
+    const a = tr[lo - 1];
+    if (t - a[0] > POS_MAX_AGE_MS) return null;
+    if (lo < tr.length) {
+      const b = tr[lo];
+      if (a[0] < b[0] && b[0] - a[0] <= 1500) {
+        const w = (t - a[0]) / (b[0] - a[0]);
+        return [a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w];
+      }
+    }
+    return [a[1], a[2]];
+  }
+
+  function snapshot(run, t) {
+    const pts = [], pids = [];
+    for (const pid of run.players.keys()) {
+      if (run.deaths.has(pid) && run.deaths.get(pid) <= t) continue;
+      const tr = run.tracks.get(pid);
+      const p = tr ? posAt(tr, t) : null;
+      if (p) { pts.push(p); pids.push(pid); }
+    }
+    return { pts, pids };
+  }
+
+  function anchors(run, t) {
+    const out = {};
+    for (const [key, tr] of run.ntracks) {
+      let i = tr.length;
+      while (i && tr[i - 1][0] > t) i--;
+      if (i && t - tr[i - 1][0] <= ANCHOR_AGE_MS) {
+        const gid = key.split(":")[0];
+        (out[gid] = out[gid] || []).push([tr[i - 1][1], tr[i - 1][2]]);
+      }
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------- ハンガリー法
+  function hungarian(cost) {
+    const n = cost.length, m = cost[0].length, INF = Infinity;
+    const u = new Array(n + 1).fill(0), v = new Array(m + 1).fill(0);
+    const p = new Array(m + 1).fill(0), way = new Array(m + 1).fill(0);
+    for (let i = 1; i <= n; i++) {
+      p[0] = i;
+      let j0 = 0;
+      const minv = new Array(m + 1).fill(INF), used = new Array(m + 1).fill(false);
+      do {
+        used[j0] = true;
+        const i0 = p[j0];
+        let delta = INF, j1 = 0;
+        for (let j = 1; j <= m; j++) {
+          if (!used[j]) {
+            const cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+            if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
+            if (minv[j] < delta) { delta = minv[j]; j1 = j; }
+          }
+        }
+        for (let j = 0; j <= m; j++) {
+          if (used[j]) { u[p[j]] += delta; v[j] -= delta; } else minv[j] -= delta;
+        }
+        j0 = j1;
+      } while (p[j0] !== 0);
+      do { const j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0);
+    }
+    const res = new Array(n).fill(0);
+    for (let j = 1; j <= m; j++) if (p[j]) res[p[j] - 1] = j - 1;
+    return res;
+  }
+
+  const tcost = (a, b) => Math.min(dist(a, b), TRUNC) ** 2;
+  function assign(obs, tmpl) {
+    if (!obs.length || !tmpl.length) return [];
+    if (obs.length <= tmpl.length) return hungarian(obs.map((a) => tmpl.map((b) => tcost(a, b)))).map((tj, oi) => [oi, tj]);
+    return hungarian(tmpl.map((a) => obs.map((b) => tcost(a, b)))).map((oi, tj) => [oi, tj]);
+  }
+
+  // ---------------------------------------------------------------- 重ね合わせ
+  function transform(pts, th, refl, tx, ty) {
+    const cs = Math.cos(th), sn = Math.sin(th);
+    return pts.map(([x0, y0]) => {
+      let x = x0 - CENTER[0]; const y = y0 - CENTER[1];
+      if (refl) x = -x;
+      return [CENTER[0] + cs * x - sn * y + tx, CENTER[1] + sn * x + cs * y + ty];
+    });
+  }
+  function untransform(pts, th, refl, tx, ty) {
+    const cs = Math.cos(th), sn = Math.sin(th);
+    return pts.map(([x0, y0]) => {
+      const x1 = x0 - CENTER[0] - tx, y1 = y0 - CENTER[1] - ty;
+      let x = cs * x1 + sn * y1; const y = -sn * x1 + cs * y1;
+      if (refl) x = -x;
+      return [CENTER[0] + x, CENTER[1] + y];
+    });
+  }
+
+  function fit(pts, tmpl, anc, tanc) {
+    const kinds = Object.keys(anc).filter((k) => k in tanc);
+    const c = CENTER;
+    const evaluate = (th, refl, tx, ty) => {
+      const q = transform(pts, th, refl, tx, ty);
+      const pairs = assign(q, tmpl);
+      const res = new Map(pairs.map(([oi, tj]) => [oi, dist(q[oi], tmpl[tj])]));
+      let cost = 0;
+      for (const r of res.values()) cost += Math.min(r, TRUNC) ** 2;
+      const apairs = [];
+      for (const k of kinds) {
+        const qa = transform(anc[k], th, refl, tx, ty);
+        for (const [oi, tj] of assign(qa, tanc[k])) {
+          const d = dist(qa[oi], tanc[k][tj]);
+          cost += ANCHOR_W * Math.min(d, TRUNC) ** 2;
+          apairs.push([anc[k][oi], tanc[k][tj], d]);
+        }
+      }
+      return { q, pairs, res, cost, apairs };
+    };
+    let best = null;
+    for (const refl of [false, true]) {
+      for (let deg = 0; deg < 360; deg += FIT_ROT_STEP) {
+        let th = deg * Math.PI / 180, tx = 0, ty = 0;
+        for (let it = 0; it < 4; it++) {
+          const { pairs, res, apairs } = evaluate(th, refl, tx, ty);
+          const W = pairs.filter(([oi]) => res.get(oi) < TRUNC).map(([oi, tj]) => [pts[oi], tmpl[tj], 1]);
+          for (const [a, b, d] of apairs) if (d < TRUNC) W.push([a, b, ANCHOR_W]);
+          if (W.length < 3) break;
+          const P = W.map(([a, , w]) => [refl ? -(a[0] - c[0]) : a[0] - c[0], a[1] - c[1], w]);
+          const Q = W.map(([, b]) => [b[0] - c[0], b[1] - c[1]]);
+          let sw = 0, pmx = 0, pmy = 0, qmx = 0, qmy = 0;
+          P.forEach((p, i) => { sw += p[2]; pmx += p[0] * p[2]; pmy += p[1] * p[2]; qmx += Q[i][0] * p[2]; qmy += Q[i][1] * p[2]; });
+          pmx /= sw; pmy /= sw; qmx /= sw; qmy /= sw;
+          let sxx = 0, sxy = 0;
+          P.forEach((p, i) => {
+            const ax = p[0] - pmx, ay = p[1] - pmy, bx = Q[i][0] - qmx, by = Q[i][1] - qmy;
+            sxx += p[2] * (ax * bx + ay * by);
+            sxy += p[2] * (ax * by - ay * bx);
+          });
+          th = Math.atan2(sxy, sxx);
+          const cs = Math.cos(th), sn = Math.sin(th);
+          tx = qmx - (cs * pmx - sn * pmy);
+          ty = qmy - (sn * pmx + cs * pmy);
+        }
+        const { q, pairs, res, cost } = evaluate(th, refl, tx, ty);
+        if (!best || cost < best.cost) {
+          const asg = new Array(pts.length).fill(0);
+          for (const [oi, tj] of pairs) asg[oi] = tj;
+          best = { assign: asg, cost, aligned: q, params: [th, refl, tx, ty] };
+        }
+      }
+    }
+    return best;
+  }
+
+  // ---------------------------------------------------------------- 照合
+  function slotRole(tp, j) {
+    const c = (tp.roles || [])[j] || {};
+    const n = Object.values(c).reduce((a, b) => a + b, 0);
+    if (!n) return null;
+    const [r, k] = Object.entries(c).sort((a, b) => b[1] - a[1])[0];
+    return k / n >= ROLE_MAJ ? r : null;
+  }
+
+  function checkRun(templates, run) {
+    const out = [];
+    const occ = new Map(run.occ.map((o) => [`${o.a}:${o.k}`, o.t]));
+    const fd = Math.min(Infinity, ...run.deaths.values());
+    for (const cp of templates.checkpoints) {
+      const t = occ.get(`${cp.ability}:${cp.occurrence}`);
+      if (t == null || t > fd) continue;
+      const { pts, pids } = snapshot(run, t);
+      if (pts.length < 6) continue;
+      const anc = anchors(run, t);
+      const roles = pids.map((p) => roleType(run.players.get(p).subType));
+      let best = null;
+      cp.templates.forEach((tp, ti) => {
+        const slots = tp.slots;
+        const fr = fit(pts, slots, anc, tp.anchors || {});
+        const sr = slots.map((_, j) => slotRole(tp, j));
+        const cost = fr.aligned.map((a, i) => slots.map((b, j) => tcost(a, b) + (sr[j] && sr[j] !== roles[i] ? ROLE_PEN : 0)));
+        const asg = hungarian(cost);
+        const tot = asg.reduce((s, j, i) => s + cost[i][j], 0);
+        if (!best || tot < best.tot) best = { tot, fr, asg, tp, ti, sr, slots };
+      });
+      const { tp, fr, asg, slots } = best;
+      const res = asg.map((j, i) => dist(fr.aligned[i], slots[j]));
+      const expected = untransform(asg.map((j) => slots[j]), ...fr.params);
+      const flags = [];
+      asg.forEach((j, i) => {
+        const lim = Math.max(MIN_DEV, tp.p90[j] + SPREAD_K);
+        if (res[i] > lim) flags.push({ pid: pids[i], kind: "pos", dev: res[i], lim });
+        else if (best.sr[j] && best.sr[j] !== roles[i]) flags.push({ pid: pids[i], kind: "role", slotRole: best.sr[j], dev: res[i] });
+      });
+      const group = flags.length >= GROUP_MIN;
+      out.push({ cp, t, pids, pts, expected, type: best.ti + 1, flags: group ? [] : flags, groupFlags: group ? flags : [], anchors: anc });
+    }
+    return out;
+  }
+
+  return { makeRun, checkRun, ROLE_NAMES };
+})();
