@@ -13,14 +13,14 @@ FF Logs のレポートURLを貼ると、誰がどこでミスったかをHTML�
 - 人別まとめ・ギミック別（フェーズ｜技 → 誰が何回）・プル別の詳細
 
 ## Web版（ブラウザだけで使う）
-https://alutye.github.io/fru-p4-sim/miss-analyzer/ を開いてURLを貼り「解析」。
+https://alutye.github.io/fru-sim/miss-analyzer/ を開いてURLを貼り「解析」。
 初回だけ FF Logs へのログインを求められます（各自の FF Logs アカウント。APIキーは不要）。
 解析結果のページURL（`?url=...` 付き）をそのまま共有できます（開いた人も各自ログインが必要）。
 
 ### 設置する人向け（最初の1回だけ）
 1. https://www.fflogs.com/api/clients →「Create Client」
    - Name：自由（例：FRU ミス解析）
-   - Redirect URL：`https://alutye.github.io/fru-p4-sim/miss-analyzer/`
+   - Redirect URL：`https://alutye.github.io/fru-sim/miss-analyzer/`
    - **Public Client にチェックを入れる**（シークレット不要の方式）
 2. 表示された Client ID を `config.js` の `FFLOGS_CLIENT_ID` に書いてコミット
    （Public Client の ID は公開されて問題ない値です）
