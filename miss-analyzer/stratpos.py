@@ -282,6 +282,50 @@ def slot_role(tp, j):
     return r if k / n >= ROLE_MAJ else None
 
 
+def _match(cp, run, t, pts, pids):
+    """チェックポイント cp の型（テンプレート）に t 時点の立ち位置を重ね、各人を担当位置に割り当てる。
+    戻り値: (best, 各人の担当位置からのずれ, 各人の担当位置の実座標)"""
+    anc = run.anchors(t)
+    roles = [role_type(run.players[p]["subType"]) for p in pids]
+    best = None
+    for ti, tp in enumerate(cp["templates"]):
+        slots = [tuple(s) for s in tp["slots"]]
+        fr = fit(pts, slots, anc, _tanchors(tp))
+        # ロールも考慮して割り当て直す（位置がほぼ同じなら、普段そのロールが立つ担当位置を優先）
+        sr = [slot_role(tp, j) for j in range(len(slots))]
+        cost = [[min(math.dist(a, b), TRUNC) ** 2 + (ROLE_PEN if sr[j] and sr[j] != roles[i] else 0)
+                 for j, b in enumerate(slots)] for i, a in enumerate(fr["aligned"])]
+        asg = hungarian(cost)
+        tot = sum(cost[i][j] for i, j in enumerate(asg))
+        if best is None or tot < best["tot"]:
+            best = {"tot": tot, "fr": fr, "asg": asg, "tp": tp, "ti": ti, "sr": sr, "slots": slots}
+    fr, asg = best["fr"], best["asg"]
+    res = [math.dist(fr["aligned"][i], best["slots"][j]) for i, j in enumerate(asg)]
+    expected = untransform([best["slots"][j] for j in asg], *fr["params"])
+    return best, res, expected
+
+
+EXPECTED_NEAR_MS = 1500   # 立ち位置図の時刻からこの範囲に学習済みのギミックがあれば担当位置を重ねる
+
+
+def expected_at(templates, run, t):
+    """時刻 t の立ち位置図に重ねる「野良主流の担当位置（クリアログの平均）」。
+    t の近くで当たった学習済みのギミックがあれば {pid: (x, y)} を返す（最初の死亡より後でもよい）。"""
+    occ = {(o["a"], o["k"]): o["t"] for o in run.occ}
+    near = [(abs(occ[(cp["ability"], cp["occurrence"])] - t), cp) for cp in templates["checkpoints"]
+            if (cp["ability"], cp["occurrence"]) in occ
+            and abs(occ[(cp["ability"], cp["occurrence"])] - t) <= EXPECTED_NEAR_MS]
+    if not near:
+        return None
+    cp = min(near, key=lambda x: x[0])[1]
+    tc = occ[(cp["ability"], cp["occurrence"])]
+    pts, pids = run.snapshot(tc)
+    if len(pts) < 3:
+        return None
+    _, _, expected = _match(cp, run, tc, pts, pids)
+    return dict(zip(pids, expected))
+
+
 def check_run(templates, run):
     """プル1つをテンプレートと照合する。最初の死亡より後のチェックポイントは見ない。
     戻り値: [{"cp", "t", "pids", "pts", "expected"(各人の担当位置・実座標), "flags": [...],
@@ -300,21 +344,8 @@ def check_run(templates, run):
         seen.append(t)
         anc = run.anchors(t)
         roles = [role_type(run.players[p]["subType"]) for p in pids]
-        best = None
-        for ti, tp in enumerate(cp["templates"]):
-            slots = [tuple(s) for s in tp["slots"]]
-            fr = fit(pts, slots, anc, _tanchors(tp))
-            # ロールも考慮して割り当て直す（位置がほぼ同じなら、普段そのロールが立つ担当位置を優先）
-            sr = [slot_role(tp, j) for j in range(len(slots))]
-            cost = [[min(math.dist(a, b), TRUNC) ** 2 + (ROLE_PEN if sr[j] and sr[j] != roles[i] else 0)
-                     for j, b in enumerate(slots)] for i, a in enumerate(fr["aligned"])]
-            asg = hungarian(cost)
-            tot = sum(cost[i][j] for i, j in enumerate(asg))
-            if best is None or tot < best["tot"]:
-                best = {"tot": tot, "fr": fr, "asg": asg, "tp": tp, "ti": ti, "sr": sr, "slots": slots}
-        tp, fr, asg = best["tp"], best["fr"], best["asg"]
-        res = [math.dist(fr["aligned"][i], best["slots"][j]) for i, j in enumerate(asg)]
-        expected = untransform([best["slots"][j] for j in asg], *fr["params"])
+        best, res, expected = _match(cp, run, t, pts, pids)
+        tp, asg = best["tp"], best["asg"]
         flags = []
         for i, j in enumerate(asg):
             lim = max(MIN_DEV, tp["p90"][j] + SPREAD_K)

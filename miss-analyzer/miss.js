@@ -185,10 +185,15 @@ async function loadStrat() {
   return stratTemplates;
 }
 
-async function checkStrat(code, f, tm, players, npcs, abil, phaseAt) {
+// snaps（死亡の瞬間の立ち位置図）には、近くに学習済みのギミックがあれば担当位置（expected）を付ける
+async function checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps = []) {
   const real = new Map([...players].filter(([, a]) => a.subType !== "LimitBreak" && a.subType !== "Unknown"));
   const run = StratPos.makeRun(await fetchAllEvents(code, f), real, npcs, f.startTime);
   const checks = StratPos.checkRun(tm, run);
+  for (const s of snaps) {
+    const e = StratPos.expectedAt(tm, run, s.t);
+    s.expected = e ? new Map([...e].map(([p, v]) => [String(p), v])) : null;
+  }
   const rows = [];
   for (const r of checks) {
     r.mech = `${abil.get(r.cp.ability) || r.cp.name}#${r.cp.occurrence}`;
@@ -325,7 +330,7 @@ async function analyze(code, fightSel) {
     let strat = null;
     if (tm && tm.encounterID === f.encounterID) {
       status(`プル #${f.id} の立ち位置を野良主流と比較中…（${i + 1}/${fights.length}）`);
-      strat = await checkStrat(code, f, tm, players, npcs, abil, phaseAt);
+      strat = await checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps);
     }
     pulls.push({
       id: f.id, kill: f.kill, percent: f.fightPercentage, duration: mmss(f.endTime - f.startTime),
@@ -383,7 +388,7 @@ async function buildSnapshots(code, fight, rows, players, npcs) {
       baiter = findBaiter(pos, enemies.filter((e) => !e.boss).map((e) => e.key), m.dead, players);
     }
     snaps.push({
-      time: mmss(m.t - fight.startTime), ability: m.name, dead: m.dead, pos,
+      t: m.t, time: mmss(m.t - fight.startTime), ability: m.name, dead: m.dead, pos,
       players: [...players.keys()].map(String).filter((k) => pos.has(k)),
       enemies, baiter,
     });
@@ -477,7 +482,9 @@ function renderSnapshot(snap, players) {
   const shown = [...snap.players, ...snap.enemies.map((e) => e.key)];
   if (!shown.length) return "<p class='sub'>座標データがありません</p>";
   const cx = 100, cy = 100;  // 絶・零式のフィールド中心
-  const half = Math.max(20, ...shown.map((k) => Math.max(Math.abs(last(k)[1] - cx), Math.abs(last(k)[2] - cy)) + 3));
+  const exp = snap.expected || new Map();  // 野良主流の担当位置（クリアログの平均）
+  const half = Math.max(20, ...shown.map((k) => Math.max(Math.abs(last(k)[1] - cx), Math.abs(last(k)[2] - cy)) + 3),
+    ...[...exp.values()].map(([x, y]) => Math.max(Math.abs(x - cx), Math.abs(y - cy)) + 3));
   const W = 460, k = W / (2 * half);
   const X = (x) => ((x - cx + half) * k).toFixed(1), Y = (y) => ((y - cy + half) * k).toFixed(1);
   const g = [`<svg viewBox="0 0 ${W} ${W}" class="map" role="img" aria-label="${esc(snap.time)} ${esc(snap.ability)} 時点の立ち位置">`,
@@ -491,6 +498,10 @@ function renderSnapshot(snap, players) {
     const [col, sz] = e.boss ? ["var(--boss)", 14] : ["var(--mirror)", 10];
     g.push(`<rect x="${(+X(x) - sz / 2).toFixed(1)}" y="${(+Y(y) - sz / 2).toFixed(1)}" width="${sz}" height="${sz}" ` +
       `transform="rotate(45 ${X(x)} ${Y(y)})" fill="${col}"><title>${esc(e.name)}</title></rect>`);
+  }
+  for (const [pid, [ex, ey]] of exp) {
+    g.push(`<circle cx="${X(ex)}" cy="${Y(ey)}" r="10" fill="none" stroke="#fff" stroke-width="1.5" stroke-dasharray="3 3" opacity=".7">` +
+      `<title>${esc(players.get(Number(pid)).name)} の担当位置（野良主流）</title></circle>`);
   }
   const bt = snap.baiter;
   if (bt) {
@@ -526,6 +537,7 @@ function renderSnapshot(snap, players) {
     `細線=直前${POS_TRAIL_MS / 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ ` +
     (bt ? (bt.kind === "fan" ? "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ "
       : "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ ") : "") +
+    (exp.size ? "点線の〇=野良主流の担当位置（クリアログの平均）／ " : "") +
     "上が北。点に触れると名前と座標</p></div>";
 }
 

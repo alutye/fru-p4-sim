@@ -218,11 +218,14 @@ def load_strat():
     return json.loads(STRAT_PATH.read_text(encoding="utf-8"))
 
 
-def check_strat(api, code, fight, tm, players, npcs, abil, phase_at):
-    """野良主流のクリアログから作ったテンプレートと、このプルの立ち位置を比べる"""
+def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
+    """野良主流のクリアログから作ったテンプレートと、このプルの立ち位置を比べる。
+    snaps（死亡の瞬間の立ち位置図）には、近くに学習済みのギミックがあれば担当位置（"expected"）を付ける"""
     real_players = {k: v for k, v in players.items() if v["subType"] not in ("LimitBreak", "Unknown")}
     run = stratpos.Run(fetch_all_events(api, code, fight), real_players, npcs, fight["startTime"])
     checks = stratpos.check_run(tm, run)
+    for sn in snaps:
+        sn["expected"] = stratpos.expected_at(tm, run, sn["t"])
     rows = []
     for r in checks:
         mech = f"{abil.get(r['cp']['ability'], r['cp']['name'])}#{r['cp']['occurrence']}"
@@ -346,7 +349,7 @@ def analyze(api, code, fight_sel, cfg):
         strat = None
         if strat_tm and strat_tm.get("encounterID") == f["encounterID"]:
             print("      野良主流の立ち位置と比較中…")
-            strat = check_strat(api, code, f, strat_tm, players, npcs, abil, phase_at)
+            strat = check_strat(api, code, f, strat_tm, players, npcs, abil, phase_at, snaps)
 
         debuff_rows = []
         for e in sorted(debuffs, key=lambda e: e["timestamp"]):
@@ -425,7 +428,7 @@ def build_snapshots(api, code, fight, rows, players, npcs):
         else:
             baiter = None
         snaps.append({
-            "time": mmss(t - fight["startTime"]), "ability": kname, "dead": dead,
+            "t": t, "time": mmss(t - fight["startTime"]), "ability": kname, "dead": dead,
             "pos": dict(pos),
             "players": [pid for pid in players if pid in pos],
             "enemies": enemies,
@@ -574,7 +577,9 @@ def render_snapshot(snap, players):
     if not shown:
         return "<div class='sub'>座標データがありません</div>"
     cx, cy = 100.0, 100.0  # 絶・零式のフィールド中心
-    half = max([20.0] + [max(abs(last[a][1] - cx), abs(last[a][2] - cy)) + 3 for a in shown])
+    exp = snap.get("expected") or {}   # 野良主流の担当位置（クリアログの平均）
+    half = max([20.0] + [max(abs(last[a][1] - cx), abs(last[a][2] - cy)) + 3 for a in shown]
+               + [max(abs(x - cx), abs(y - cy)) + 3 for x, y in exp.values()])
     W = 460
     k = W / (2 * half)
     X = lambda x: (x - cx + half) * k
@@ -591,6 +596,9 @@ def render_snapshot(snap, players):
         col, sz = ("#b48cf2", 14) if is_boss else ("#7fd4f0", 10)
         g.append(f"<rect x='{X(x) - sz / 2:.1f}' y='{Y(y) - sz / 2:.1f}' width='{sz}' height='{sz}' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='{col}'><title>{esc(name)}</title></rect>")
+    for pid, (ex, ey) in exp.items():
+        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='10' fill='none' stroke='#fff' stroke-width='1.5' "
+                 f"stroke-dasharray='3 3' opacity='.7'><title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
     bt = snap.get("baiter")
     if bt:
         # 発生源（鏡・砂時計など）→ 誘導者 → その延長（一番遠い死者まで）を1本の線で描く
@@ -624,6 +632,7 @@ def render_snapshot(snap, players):
               f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ "
               + ({"fan": "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ ",
                   "beam": "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ "}[bt["kind"]] if bt else "")
+              + ("点線の〇=野良主流の担当位置（クリアログの平均）／ " if exp else "")
               + "上が北。点にカーソルを合わせると名前と座標</div>")
     bt_txt = ""
     if bt:
