@@ -10,6 +10,10 @@ const StratPos = (() => {
   const ANCHOR_W = 3.0;
   const ANCHOR_AGE_MS = 2500;
   const POS_MAX_AGE_MS = 3000;
+  // 回転するギミック（P3 時間圧縮の砂時計など）。stratpos.py の ROT_* と同じ
+  const ROT_GAP_MS = 2500, ROT_MIN_CASTS = 3, ROT_MIN_TURN = 30, ROT_NEAR = 1.0, ROT_LEAD_MS = 10000;
+  const ROT_BAIT_NEAR = 5.0, ROT_BAIT_MIN_DEV = 1.5;  // 回転するオブジェクトの誘導役（stratpos.py と同じ）
+  const pmod = (a, m) => ((a % m) + m) % m;  // Python の % と同じ（負にならない）
   const MIN_DEV = 3.0;
   const SPREAD_K = 1.5;
   const ROLE_MAJ = 0.85;
@@ -28,7 +32,12 @@ const StratPos = (() => {
     const tracks = new Map(), ntracks = new Map(), occ = [], deaths = new Map();
     const last = new Map(), cnt = new Map();
     const push = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
+    const helperCasts = new Map();  // "id:instance:ability" -> [[ts, x, y, facing]]
     for (const e of events) {
+      if (e.type === "cast" && npcs.has(e.sourceID) && (npcs.get(e.sourceID).gameID || 0) >= HELPER_GAME_ID) {
+        const r = e.sourceResources || {};
+        if ("facing" in r && "x" in r) push(helperCasts, `${e.sourceID}:${e.sourceInstance || 1}:${e.abilityGameID}`, [e.timestamp, r.x / 100, r.y / 100, r.facing]);
+      }
       for (const side of ["source", "target"]) {
         const r = e[side + "Resources"], i = e[side + "ID"];
         if (!r || !("x" in r)) continue;
@@ -49,7 +58,23 @@ const StratPos = (() => {
     }
     // 同じ時刻のサンプルは x, y の順に並べる（stratpos.py の tuple の並べ替えと同じ結果にする）
     for (const v of [...tracks.values(), ...ntracks.values()]) v.sort((x, y) => x[0] - y[0] || x[1] - y[1] || x[2] - y[2]);
-    return { players, tracks, ntracks, occ, deaths, start };
+    // 補助オブジェクトが続けて撃つ技の向きの増減から、回転方向（+1/-1）を求める
+    const rotations = [];
+    for (const casts of helperCasts.values()) {
+      casts.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3]);
+      let run = [casts[0]];
+      for (const c of [...casts.slice(1), null]) {
+        const prev = run[run.length - 1];
+        if (c && c[0] - prev[0] <= ROT_GAP_MS && Math.hypot(c[1] - prev[1], c[2] - prev[2]) < 0.5) { run.push(c); continue; }
+        if (run.length >= ROT_MIN_CASTS) {
+          let turn = 0;
+          for (let i = 1; i < run.length; i++) turn += pmod(run[i][3] - run[i - 1][3] + 314.16, 628.32) - 314.16;
+          if (Math.abs(turn) >= ROT_MIN_TURN) rotations.push([run[0][1], run[0][2], run[0][0], run[run.length - 1][0], turn > 0 ? 1 : -1]);
+        }
+        if (c) run = [c];
+      }
+    }
+    return { players, tracks, ntracks, occ, deaths, start, rotations };
   }
 
   function posAt(tr, t) {
@@ -79,15 +104,48 @@ const StratPos = (() => {
     return { pts, pids };
   }
 
-  function anchors(run, t) {
-    const out = {};
+  function objects(run, t) {
+    const out = [];
     for (const [key, tr] of run.ntracks) {
       let i = tr.length;
       while (i && tr[i - 1][0] > t) i--;
-      if (i && t - tr[i - 1][0] <= ANCHOR_AGE_MS) {
-        const gid = key.split(":")[0];
-        (out[gid] = out[gid] || []).push([tr[i - 1][1], tr[i - 1][2]]);
-      }
+      if (i && t - tr[i - 1][0] <= ANCHOR_AGE_MS) out.push([key.split(":")[0], [tr[i - 1][1], tr[i - 1][2]]]);
+    }
+    return out;
+  }
+  function anchors(run, t) {
+    const out = {};
+    for (const [kind, p] of objects(run, t)) (out[kind] = out[kind] || []).push(p);
+    return out;
+  }
+  // t 時点で回転しているオブジェクト（砂時計など） [[種類, [x, y], +1/-1]]
+  function rotAnchors(run, t) {
+    const out = [];
+    for (const [kind, p] of objects(run, t)) {
+      const rot = run.rotations.find(([x, y, t0, t1]) => t0 - ROT_LEAD_MS <= t && t <= t1 && Math.hypot(p[0] - x, p[1] - y) <= ROT_NEAR);
+      if (rot) out.push([kind, p, rot[4]]);
+    }
+    return out;
+  }
+  // 回転するオブジェクト a から見た座標軸：u=外向き（中心→a）、v=回転方向に90°
+  function localFrame(a, sign) {
+    const dx = a[0] - CENTER[0], dy = a[1] - CENTER[1], n = Math.hypot(dx, dy) || 1;
+    const u = [dx / n, dy / n];
+    return [u, [-u[1] * sign, u[0] * sign]];
+  }
+  // 回転するオブジェクトの誘導役（一番近い人）と学習済みの誘導位置 [[番号, [x, y, 半径], ずれ, 許容]]
+  function rotBaits(cp, run, t, pts) {
+    const rb = cp.rot_bait || {};
+    const out = [];
+    for (const [kind, a, sign] of rotAnchors(run, t)) {
+      if (!(kind in rb) || !pts.length) continue;
+      let i = 0;
+      pts.forEach((p, k) => { if (dist(p, a) < dist(pts[i], a)) i = k; });
+      if (dist(pts[i], a) > ROT_BAIT_NEAR) continue;
+      const [lu, lv] = rb[kind].offset, r = rb[kind].p90;
+      const [u, v] = localFrame(a, sign);
+      const spot = [a[0] + lu * u[0] + lv * v[0], a[1] + lu * u[1] + lv * v[1]];
+      out.push([i, [spot[0], spot[1], Math.max(RANGE_MIN, r)], dist(pts[i], spot), Math.max(ROT_BAIT_MIN_DEV, r + 0.5)]);
     }
     return out;
   }
@@ -231,7 +289,15 @@ const StratPos = (() => {
       const { best, res, expected } = match(cp, run, t, pts, pids);
       const { tp, asg } = best;
       const flags = [];
+      const baits = new Map(rotBaits(cp, run, t, pts).map(([i, spot, dev, lim]) => [i, { spot, dev, lim }]));
       asg.forEach((j, i) => {
+        if (baits.has(i)) {
+          // 回転するオブジェクトの誘導役は、回転方向に合った誘導位置と比べる
+          const b = baits.get(i);
+          expected[i] = b.spot;
+          if (b.dev > b.lim) flags.push({ pid: pids[i], kind: "bait", dev: b.dev, lim: b.lim });
+          return;
+        }
         const lim = Math.max(MIN_DEV, tp.p90[j] + SPREAD_K);
         if (res[i] > lim) flags.push({ pid: pids[i], kind: "pos", dev: res[i], lim });
         else if (best.sr[j] && best.sr[j] !== roles[i]) flags.push({ pid: pids[i], kind: "role", slotRole: best.sr[j], dev: res[i] });
@@ -258,13 +324,16 @@ const StratPos = (() => {
     });
     const { fr, asg, slots } = best;
     const res = asg.map((j, i) => dist(fr.aligned[i], slots[j]));
-    const expected = untransform(asg.map((j) => slots[j]), ...fr.params);
+    // 各人の担当位置（実座標）と、その担当位置でクリアの人の9割が立っていた範囲（半径）
+    const expected = untransform(asg.map((j) => slots[j]), ...fr.params)
+      .map(([x, y], i) => [x, y, Math.max(RANGE_MIN, best.tp.p90[asg[i]])]);
     return { best, res, expected };
   }
 
+  const RANGE_MIN = 0.8;  // 図の点線の〇（クリアの人の9割が立っていた範囲）の最小半径（ヤルム）
   const EXPECTED_NEAR_MS = 1500;  // 立ち位置図の時刻からこの範囲に学習済みのギミックがあれば担当位置を重ねる
 
-  // 時刻 t の立ち位置図に重ねる「野良主流の担当位置（クリアログの平均）」。Map(pid → [x, y]) か null
+  // 時刻 t の立ち位置図に重ねる「野良主流の担当位置（クリアログの中央値）」。Map(pid → [x, y]) か null
   function expectedAt(templates, run, t) {
     const occ = new Map(run.occ.map((o) => [`${o.a}:${o.k}`, o.t]));
     let near = null;
@@ -277,6 +346,7 @@ const StratPos = (() => {
     const { pts, pids } = snapshot(run, near.tc);
     if (pts.length < 3) return null;
     const { expected } = match(near.cp, run, near.tc, pts, pids);
+    for (const [i, spot] of rotBaits(near.cp, run, near.tc, pts)) expected[i] = spot;  // 誘導役は回転方向に合った誘導位置
     return new Map(pids.map((p, i) => [p, expected[i]]));
   }
 

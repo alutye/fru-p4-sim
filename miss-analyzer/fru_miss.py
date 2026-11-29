@@ -37,6 +37,14 @@ CONFIG_PATH = HERE / "fflogs_config.json"
 # 野良主流の立ち位置テンプレート（strat_learn.py で作る）。無ければ立ち位置チェックはしない
 STRAT_PATH = HERE / "strat_templates.json"
 STRAT_MAP_MAX = 6   # 立ち位置ずれの図を1プルに何枚まで描くか
+# 立ち位置図の背景に敷く床の画像（真上から見たもの）。matora さんの ff14sst の画像を直接読み込む
+# （このリポジトリには入れない）。画像は 1440px 四方で、円の縁（713px）がフィールドの半径20ヤルム
+FLOOR_ENCOUNTER = 1079   # 絶もうひとつの未来
+FLOOR_BASE = "https://matora.xyz/ff14sst/sst_contents/image/floor/ex_eden/"
+FLOOR_BY_PHASE = {1: "E11s-Arena.png", 2: "E08s-Arena.png", 3: "E12s-P2-Arena.png",
+                  4: "E12s-P2-Arena.png", 5: "E12s-P1-Arena.png"}
+FLOOR_HALF = 20 * 720 / 713   # 画像の中心から端までの長さ（ヤルム）
+STRAT_CIRCLE_R = 1.0  # 立ち位置図の点線の〇（野良主流の担当位置）の半径（ヤルム。全員同じ大きさ）
 
 # ミスの目印になるデバフ（日本語 / 英語どちらのログでも拾えるように両方）
 # 処理上わざと付くもの（タンクスイッチ等）が混ざる場合は fflogs_config.json の
@@ -218,6 +226,25 @@ def load_strat():
     return json.loads(STRAT_PATH.read_text(encoding="utf-8"))
 
 
+def floor_url(fight, t):
+    """時刻 t のフェーズの床の画像の URL（対応していないボスなら None）"""
+    if fight.get("encounterID") != FLOOR_ENCOUNTER:
+        return None
+    ph = 1
+    for x in fight.get("phaseTransitions") or []:
+        if x["startTime"] <= t:
+            ph = x["id"]
+    return FLOOR_BASE + FLOOR_BY_PHASE[ph] if ph in FLOOR_BY_PHASE else None
+
+
+def floor_svg(url, X, Y, k):
+    """立ち位置図の背景の床（フィールド中心 x=100, y=100 に合わせて敷く）"""
+    if not url:
+        return ""
+    return (f"<image href='{esc(url)}' x='{X(100 - FLOOR_HALF):.1f}' y='{Y(100 - FLOOR_HALF):.1f}' "
+            f"width='{2 * FLOOR_HALF * k:.1f}' height='{2 * FLOOR_HALF * k:.1f}' opacity='.8' preserveAspectRatio='none'/>")
+
+
 def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
     """野良主流のクリアログから作ったテンプレートと、このプルの立ち位置を比べる。
     snaps（死亡の瞬間の立ち位置図）には、近くに学習済みのギミックがあれば担当位置（"expected"）を付ける"""
@@ -350,6 +377,8 @@ def analyze(api, code, fight_sel, cfg):
         if strat_tm and strat_tm.get("encounterID") == f["encounterID"]:
             print("      野良主流の立ち位置と比較中…")
             strat = check_strat(api, code, f, strat_tm, players, npcs, abil, phase_at, snaps)
+        for sn in snaps + ((strat or {}).get("snaps") or []):
+            sn["floor"] = floor_url(f, sn["t"])
 
         debuff_rows = []
         for e in sorted(debuffs, key=lambda e: e["timestamp"]):
@@ -577,9 +606,9 @@ def render_snapshot(snap, players):
     if not shown:
         return "<div class='sub'>座標データがありません</div>"
     cx, cy = 100.0, 100.0  # 絶・零式のフィールド中心
-    exp = snap.get("expected") or {}   # 野良主流の担当位置（クリアログの平均）
+    exp = snap.get("expected") or {}   # 野良主流の担当位置（クリアログの中央値）
     half = max([20.0] + [max(abs(last[a][1] - cx), abs(last[a][2] - cy)) + 3 for a in shown]
-               + [max(abs(x - cx), abs(y - cy)) + 3 for x, y in exp.values()])
+               + [max(abs(x - cx), abs(y - cy)) + STRAT_CIRCLE_R + 1 for x, y, _ in exp.values()])
     W = 460
     k = W / (2 * half)
     X = lambda x: (x - cx + half) * k
@@ -587,6 +616,7 @@ def render_snapshot(snap, players):
     g = [f"<svg viewBox='0 0 {W} {W}' width='{W}' height='{W}' class='map' role='img' "
          f"aria-label='{esc(snap['time'])} {esc(snap['ability'])} 時点の立ち位置'>",
          f"<rect width='{W}' height='{W}' fill='#101116'/>",
+         floor_svg(snap.get("floor"), X, Y, k),
          f"<circle cx='{X(cx):.1f}' cy='{Y(cy):.1f}' r='{20 * k:.1f}' fill='none' stroke='#2f3240'/>",
          f"<line x1='{X(cx):.1f}' y1='0' x2='{X(cx):.1f}' y2='{W}' stroke='#22242e'/>",
          f"<line x1='0' y1='{Y(cy):.1f}' x2='{W}' y2='{Y(cy):.1f}' stroke='#22242e'/>",
@@ -596,8 +626,8 @@ def render_snapshot(snap, players):
         col, sz = ("#b48cf2", 14) if is_boss else ("#7fd4f0", 10)
         g.append(f"<rect x='{X(x) - sz / 2:.1f}' y='{Y(y) - sz / 2:.1f}' width='{sz}' height='{sz}' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='{col}'><title>{esc(name)}</title></rect>")
-    for pid, (ex, ey) in exp.items():
-        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='10' fill='none' stroke='#fff' stroke-width='1.5' "
+    for pid, (ex, ey, _) in exp.items():
+        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='{STRAT_CIRCLE_R * k:.1f}' fill='none' stroke='#fff' stroke-width='1.5' "
                  f"stroke-dasharray='3 3' opacity='.7'><title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
     bt = snap.get("baiter")
     if bt:
@@ -632,7 +662,7 @@ def render_snapshot(snap, players):
               f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ "
               + ({"fan": "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ ",
                   "beam": "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ "}[bt["kind"]] if bt else "")
-              + ("点線の〇=野良主流の担当位置（クリアログの平均）／ " if exp else "")
+              + ("点線の〇=野良主流の担当位置（クリアした人の中央値）／ " if exp else "")
               + "上が北。点にカーソルを合わせると名前と座標</div>")
     bt_txt = ""
     if bt:
@@ -766,6 +796,8 @@ def render_strat(st, players):
     h.append("<table><tr><th>時間</th><th>フェーズ</th><th>ギミック</th><th>プレイヤー</th><th>内容</th></tr>")
     for r in st["rows"]:
         what = (f"担当位置から {r['dev']:.1f} ヤルム（クリアでは {r['lim']:.1f} 以内）" if r["kind"] == "pos" else
+                f"誘導位置（回転方向に合った側）から {r['dev']:.1f} ヤルム（クリアでは {r['lim']:.1f} 以内）"
+                if r["kind"] == "bait" else
                 f"普段は{stratpos.ROLE_NAMES[r['slot_role']]}が立つ位置にいた（担当違いの可能性）")
         a = players[r["pid"]]
         h.append(f"<tr><td>{r['time']}</td><td>{esc(r['phase'])}</td><td>{esc(r['mech'])}</td>"
@@ -782,7 +814,8 @@ def render_strat_map(r, players):
     pts = dict(zip(r["pids"], r["pts"]))
     exp = dict(zip(r["pids"], r["expected"]))
     anc = [p for v in r["anchors"].values() for p in v]
-    allp = list(pts.values()) + list(exp.values()) + anc
+    allp = list(pts.values()) + [(x + STRAT_CIRCLE_R, y + STRAT_CIRCLE_R) for x, y, _ in exp.values()] \
+        + [(x - STRAT_CIRCLE_R, y - STRAT_CIRCLE_R) for x, y, _ in exp.values()] + anc
     cx, cy = 100.0, 100.0
     half = max([20.0] + [max(abs(x - cx), abs(y - cy)) + 3 for x, y in allp])
     W = 360
@@ -793,6 +826,7 @@ def render_strat_map(r, players):
     g = [f"<svg viewBox='0 0 {W} {W}' width='{W}' height='{W}' class='map' role='img' "
          f"aria-label='{esc(r['time'])} {esc(r['mech'])} の立ち位置'>",
          f"<rect width='{W}' height='{W}' fill='#101116'/>",
+         floor_svg(r.get("floor"), X, Y, k),
          f"<circle cx='{X(cx):.1f}' cy='{Y(cy):.1f}' r='{20 * k:.1f}' fill='none' stroke='#2f3240'/>",
          f"<line x1='{X(cx):.1f}' y1='0' x2='{X(cx):.1f}' y2='{W}' stroke='#22242e'/>",
          f"<line x1='0' y1='{Y(cy):.1f}' x2='{W}' y2='{Y(cy):.1f}' stroke='#22242e'/>",
@@ -800,12 +834,12 @@ def render_strat_map(r, players):
     for x, y in anc:
         g.append(f"<rect x='{X(x) - 5:.1f}' y='{Y(y) - 5:.1f}' width='10' height='10' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='#7fd4f0' opacity='.8'/>")
-    for pid, (ex, ey) in exp.items():
-        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='10' fill='none' stroke='#fff' stroke-width='1.5' "
+    for pid, (ex, ey, _) in exp.items():
+        g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='{STRAT_CIRCLE_R * k:.1f}' fill='none' stroke='#fff' stroke-width='1.5' "
                  f"stroke-dasharray='3 3' opacity='{1 if pid in flagged else .55}'>"
                  f"<title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
     for pid in flagged:
-        (x, y), (ex, ey) = pts[pid], exp[pid]
+        (x, y), (ex, ey, _) = pts[pid], exp[pid]
         g.append(f"<line x1='{X(x):.1f}' y1='{Y(y):.1f}' x2='{X(ex):.1f}' y2='{Y(ey):.1f}' stroke='#f0c060' stroke-width='1.5'/>")
     for pid, (x, y) in pts.items():
         a = players[pid]
@@ -818,7 +852,8 @@ def render_strat_map(r, players):
                  f"font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
     return (f"<div class='snap'><div><b>{esc(r['time'])} {esc(r['mech'])}</b>（型{r['type']}） ずれ：{names}</div>"
-            + "".join(g) + "<div class='sub'>● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（黄線でずれた人とつなぐ）／ "
+            + "".join(g) + "<div class='sub'>● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（クリアした人の中央値。"
+            "黄線でずれた人とつなぐ）／ "
             "◆ ギミックのオブジェクト ／ 上が北</div></div>")
 
 
