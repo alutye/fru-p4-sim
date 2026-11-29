@@ -599,7 +599,7 @@ def role_color(sub):
 
 def render_snapshot(snap, players):
     """致命打の瞬間の立ち位置を SVG で描く（上が北）。
-    点 = 致命打時点の位置、細線 = 直前3秒の移動、◆ = ボスと鏡。"""
+    点 = 致命打時点の位置、◆ = ボスと鏡・砂時計。"""
     pos = snap["pos"]
     last = {aid: v[-1] for aid, v in pos.items()}
     shown = snap["players"] + [aid for aid, _, _ in snap["enemies"]]
@@ -630,21 +630,6 @@ def render_snapshot(snap, players):
         g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='{STRAT_CIRCLE_R * k:.1f}' fill='none' stroke='#fff' stroke-width='1.5' "
                  f"stroke-dasharray='3 3' opacity='.7'><title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
     bt = snap.get("baiter")
-    if bt:
-        # 発生源（鏡・砂時計など）→ 誘導者 → その延長（一番遠い死者まで）を1本の線で描く
-        mx, my = last[bt["src"]][1:]
-        bx, by = last[bt["pid"]][1:]
-        far = max(math.dist((mx, my), last[d][1:]) for d in snap["dead"] if d in last)
-        n = math.dist((mx, my), (bx, by)) or 1
-        ex, ey = mx + (bx - mx) / n * far, my + (by - my) / n * far
-        g.append(f"<line x1='{X(mx):.1f}' y1='{Y(my):.1f}' x2='{X(ex):.1f}' y2='{Y(ey):.1f}' "
-                 f"stroke='#f0c060' stroke-width='2' opacity='.85'/>")
-    for pid in snap["players"]:
-        trail = pos[pid]
-        if len(trail) > 1:
-            pts = " ".join(f"{X(x):.1f},{Y(y):.1f}" for _, x, y in trail)
-            g.append(f"<polyline points='{pts}' fill='none' stroke='{role_color(players[pid]['subType'])}' "
-                     f"stroke-width='1.5' opacity='.45'/>")
     for pid in snap["players"]:
         a = players[pid]
         job = JOBS.get(a["subType"], a["subType"])
@@ -659,9 +644,7 @@ def render_snapshot(snap, players):
                  f"font-size='12' font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
     legend = ("<div class='sub'>● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ "
-              f"細線=直前{POS_TRAIL_MS // 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ "
-              + ({"fan": "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ ",
-                  "beam": "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ "}[bt["kind"]] if bt else "")
+              "◆紫=ボス ◆水色=鏡・砂時計 ／ "
               + ("点線の〇=野良主流の担当位置（クリアした人の中央値）／ " if exp else "")
               + "上が北。点にカーソルを合わせると名前と座標</div>")
     bt_txt = ""

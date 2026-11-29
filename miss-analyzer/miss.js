@@ -525,18 +525,6 @@ function renderSnapshot(snap, players) {
       `<title>${esc(players.get(Number(pid)).name)} の担当位置（野良主流）</title></circle>`);
   }
   const bt = snap.baiter;
-  if (bt) {
-    const [mx, my] = last(bt.src).slice(1), [bx, by] = last(bt.pid).slice(1);
-    const far = Math.max(...[...snap.dead].filter((d) => pos.has(d)).map((d) => dist([mx, my], last(d).slice(1))));
-    const n = dist([mx, my], [bx, by]) || 1;
-    g.push(`<line x1="${X(mx)}" y1="${Y(my)}" x2="${X(mx + (bx - mx) / n * far)}" y2="${Y(my + (by - my) / n * far)}" ` +
-      `stroke="var(--bait)" stroke-width="2" opacity=".85"/>`);
-  }
-  for (const pid of snap.players) {
-    const tr = pos.get(pid);
-    if (tr.length > 1) g.push(`<polyline points="${tr.map(([, x, y]) => `${X(x)},${Y(y)}`).join(" ")}" fill="none" ` +
-      `stroke="${roleColor(players.get(Number(pid)).subType)}" stroke-width="1.5" opacity=".45"/>`);
-  }
   for (const pid of snap.players) {
     const a = players.get(Number(pid)), [, x, y] = last(pid), dead = snap.dead.has(pid), j = job(a.subType);
     g.push(`<g><title>${esc(a.name)}（${esc(j)}）${dead ? "・死亡" : ""} x=${x.toFixed(1)} y=${y.toFixed(1)}</title>` +
@@ -555,9 +543,7 @@ function renderSnapshot(snap, players) {
   }
   return `<div class="snap"><div><b>${esc(snap.time)} ${esc(snap.ability)}</b> の瞬間の立ち位置${btTxt}</div>${g.join("")}` +
     `<p class="sub">● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ ` +
-    `細線=直前${POS_TRAIL_MS / 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ ` +
-    (bt ? (bt.kind === "fan" ? "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ "
-      : "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ ") : "") +
+    `◆紫=ボス ◆水色=鏡・砂時計 ／ ` +
     (exp.size ? "点線の〇=野良主流の担当位置（クリアした人の中央値）／ " : "") +
     "上が北。点に触れると名前と座標</p></div>";
 }
