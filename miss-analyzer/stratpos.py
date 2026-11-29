@@ -29,6 +29,7 @@ MIN_DEV = 3.0              # これ未満のずれは無視（ヤルム）
 SPREAD_K = 1.5             # 担当位置のばらつき（クリアの90%点）+ この値 より離れていたら「ずれ」
 ROLE_MAJ = 0.85            # 担当位置に同じロールがこの割合以上で立っていれば「そのロールの位置」
 ROLE_PEN = 4.0             # ロール違いの割り当てに足すコスト（ヤルム^2）
+SAME_MOMENT_MS = 1000      # これ以内に当たった別の技のチェックポイントは同じ立ち位置なので1つだけ見る
 GROUP_MIN = 4              # 1か所でこの人数以上ずれていたら個人のミスではなく
                            # 「パーティ全体の配置が違う」（方式の違い・全体の崩れ）として扱う
 
@@ -288,13 +289,15 @@ def check_run(templates, run):
     out = []
     occ = {(o["a"], o["k"]): o["t"] for o in run.occ}
     fd = run.first_death()
+    seen = []  # 比べた時刻（同じ瞬間の別の技で二重に数えないため）
     for cp in templates["checkpoints"]:
         t = occ.get((cp["ability"], cp["occurrence"]))
-        if t is None or t > fd:
+        if t is None or t > fd or any(abs(t - s) <= SAME_MOMENT_MS for s in seen):
             continue
         pts, pids = run.snapshot(t)
         if len(pts) < 6:
             continue
+        seen.append(t)
         anc = run.anchors(t)
         roles = [role_type(run.players[p]["subType"]) for p in pids]
         best = None
