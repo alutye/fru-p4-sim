@@ -10,6 +10,9 @@ const StratPos = (() => {
   const ANCHOR_W = 3.0;
   const ANCHOR_AGE_MS = 2500;
   const POS_MAX_AGE_MS = 3000;
+  // 回転するギミック（P3 時間圧縮の砂時計など）。stratpos.py の ROT_* と同じ
+  const ROT_GAP_MS = 2500, ROT_MIN_CASTS = 3, ROT_MIN_TURN = 30, ROT_NEAR = 1.0, ROT_LEAD_MS = 10000, ROT_MISMATCH_W = 3.0;
+  const pmod = (a, m) => ((a % m) + m) % m;  // Python の % と同じ（負にならない）
   const MIN_DEV = 3.0;
   const SPREAD_K = 1.5;
   const ROLE_MAJ = 0.85;
@@ -28,7 +31,12 @@ const StratPos = (() => {
     const tracks = new Map(), ntracks = new Map(), occ = [], deaths = new Map();
     const last = new Map(), cnt = new Map();
     const push = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
+    const helperCasts = new Map();  // "id:instance:ability" -> [[ts, x, y, facing]]
     for (const e of events) {
+      if (e.type === "cast" && npcs.has(e.sourceID) && (npcs.get(e.sourceID).gameID || 0) >= HELPER_GAME_ID) {
+        const r = e.sourceResources || {};
+        if ("facing" in r && "x" in r) push(helperCasts, `${e.sourceID}:${e.sourceInstance || 1}:${e.abilityGameID}`, [e.timestamp, r.x / 100, r.y / 100, r.facing]);
+      }
       for (const side of ["source", "target"]) {
         const r = e[side + "Resources"], i = e[side + "ID"];
         if (!r || !("x" in r)) continue;
@@ -49,7 +57,23 @@ const StratPos = (() => {
     }
     // 同じ時刻のサンプルは x, y の順に並べる（stratpos.py の tuple の並べ替えと同じ結果にする）
     for (const v of [...tracks.values(), ...ntracks.values()]) v.sort((x, y) => x[0] - y[0] || x[1] - y[1] || x[2] - y[2]);
-    return { players, tracks, ntracks, occ, deaths, start };
+    // 補助オブジェクトが続けて撃つ技の向きの増減から、回転方向（+1/-1）を求める
+    const rotations = [];
+    for (const casts of helperCasts.values()) {
+      casts.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3]);
+      let run = [casts[0]];
+      for (const c of [...casts.slice(1), null]) {
+        const prev = run[run.length - 1];
+        if (c && c[0] - prev[0] <= ROT_GAP_MS && Math.hypot(c[1] - prev[1], c[2] - prev[2]) < 0.5) { run.push(c); continue; }
+        if (run.length >= ROT_MIN_CASTS) {
+          let turn = 0;
+          for (let i = 1; i < run.length; i++) turn += pmod(run[i][3] - run[i - 1][3] + 314.16, 628.32) - 314.16;
+          if (Math.abs(turn) >= ROT_MIN_TURN) rotations.push([run[0][1], run[0][2], run[0][0], run[run.length - 1][0], turn > 0 ? 1 : -1]);
+        }
+        if (c) run = [c];
+      }
+    }
+    return { players, tracks, ntracks, occ, deaths, start, rotations };
   }
 
   function posAt(tr, t) {
@@ -85,8 +109,11 @@ const StratPos = (() => {
       let i = tr.length;
       while (i && tr[i - 1][0] > t) i--;
       if (i && t - tr[i - 1][0] <= ANCHOR_AGE_MS) {
-        const gid = key.split(":")[0];
-        (out[gid] = out[gid] || []).push([tr[i - 1][1], tr[i - 1][2]]);
+        const p = [tr[i - 1][1], tr[i - 1][2]];
+        // 回転しているオブジェクトは種類の末尾に + / - を付ける（例: "17832+"）
+        const rot = run.rotations.find(([x, y, t0, t1]) => t0 - ROT_LEAD_MS <= t && t <= t1 && Math.hypot(p[0] - x, p[1] - y) <= ROT_NEAR);
+        const kind = key.split(":")[0] + (rot ? (rot[4] > 0 ? "+" : "-") : "");
+        (out[kind] = out[kind] || []).push(p);
       }
     }
     return out;
@@ -150,8 +177,19 @@ const StratPos = (() => {
     });
   }
 
+  // 左右反転すると回転方向が逆になるので、回転方向つきの種類の + と - を入れ替える
+  const flipKind = (k, refl) => (refl && (k.endsWith("+") || k.endsWith("-")) ? k.slice(0, -1) + (k.endsWith("+") ? "-" : "+") : k);
+  const isRot = (k) => k.endsWith("+") || k.endsWith("-");
+  function rotMismatch(anc, tanc, refl) {
+    const obs = new Map(), tmp = new Map();
+    for (const [k, v] of Object.entries(anc)) if (isRot(k)) obs.set(flipKind(k, refl), (obs.get(flipKind(k, refl)) || 0) + v.length);
+    for (const [k, v] of Object.entries(tanc)) if (isRot(k)) tmp.set(k, v.length);
+    let n = 0;
+    for (const k of new Set([...obs.keys(), ...tmp.keys()])) n += Math.abs((obs.get(k) || 0) - (tmp.get(k) || 0));
+    return n;
+  }
+
   function fit(pts, tmpl, anc, tanc) {
-    const kinds = Object.keys(anc).filter((k) => k in tanc);
     const c = CENTER;
     const evaluate = (th, refl, tx, ty) => {
       const q = transform(pts, th, refl, tx, ty);
@@ -160,14 +198,17 @@ const StratPos = (() => {
       let cost = 0;
       for (const r of res.values()) cost += Math.min(r, TRUNC) ** 2;
       const apairs = [];
-      for (const k of kinds) {
+      for (const k of Object.keys(anc)) {
+        const tk = flipKind(k, refl);
+        if (!(tk in tanc)) continue;
         const qa = transform(anc[k], th, refl, tx, ty);
-        for (const [oi, tj] of assign(qa, tanc[k])) {
-          const d = dist(qa[oi], tanc[k][tj]);
+        for (const [oi, tj] of assign(qa, tanc[tk])) {
+          const d = dist(qa[oi], tanc[tk][tj]);
           cost += ANCHOR_W * Math.min(d, TRUNC) ** 2;
-          apairs.push([anc[k][oi], tanc[k][tj], d]);
+          apairs.push([anc[k][oi], tanc[tk][tj], d]);
         }
       }
+      cost += ANCHOR_W * ROT_MISMATCH_W * TRUNC ** 2 * rotMismatch(anc, tanc, refl);
       return { q, pairs, res, cost, apairs };
     };
     let best = null;

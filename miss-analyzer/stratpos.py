@@ -23,6 +23,15 @@ TRUNC = 6.0                # 外れ値に引っ張られないよう、距離は
 ANCHOR_W = 3.0             # 基準点を重ねる重み（プレイヤー1人の何倍か）
 ANCHOR_AGE_MS = 2500       # 基準点はこの時間以内に座標が出ているものだけ（消えたオブジェクトを除く）
 POS_MAX_AGE_MS = 3000      # プレイヤーの座標がこれより古ければ「不明」
+# 回転するギミック（P3 時間圧縮の砂時計など）：見えない補助オブジェクトが同じ技を続けて撃ち、
+# そのたびに向き（facing、1/100ラジアン）が一定方向に変わる。その増減の向きを回転方向とし、
+# 同じ位置にある見えるオブジェクトの基準点を「gameID+」「gameID-」と回転方向つきの種類にする
+ROT_GAP_MS = 2500          # 続けて撃つ間隔がこれ以内なら同じ回転
+ROT_MIN_CASTS = 3          # 回転とみなすのに必要な発射数
+ROT_MIN_TURN = 30          # 向きの変化の合計がこれ以上（1/100ラジアン）なら回転とみなす
+ROT_NEAR = 1.0             # 補助オブジェクトと見えるオブジェクトがこの距離以内なら同じもの（ヤルム）
+ROT_LEAD_MS = 10000        # 回転が始まるこの時間前から回転方向つきで扱う（誘導はビームが回り始める前）
+ROT_MISMATCH_W = 3.0       # 回転方向が合わない基準点1つあたりのコスト（ANCHOR_W 倍の TRUNC^2）
 
 # 照合の閾値
 MIN_DEV = 3.0              # これ未満のずれは無視（ヤルム）
@@ -53,8 +62,16 @@ class Run:
         self.ntracks = defaultdict(list)   # (gameID, id, instance) -> [(ts, x, y)]
         self.occ = []                      # [{"a": gameID, "k": 何回目, "t": 最初のヒット時刻}]
         self.deaths = {}                   # pid -> 死亡時刻
+        self.rotations = []                # [(x, y, 開始時刻, 終了時刻, +1/-1)]
         last, cnt = {}, Counter()
+        helper_casts = defaultdict(list)   # (id, instance, ability) -> [(ts, x, y, facing)]
         for e in events:
+            if e.get("type") == "cast" and e.get("sourceID") in npcs \
+                    and (npcs[e["sourceID"]].get("gameID") or 0) >= HELPER_GAME_ID:
+                r = e.get("sourceResources") or {}
+                if "facing" in r and "x" in r:
+                    helper_casts[(e["sourceID"], e.get("sourceInstance") or 1, e.get("abilityGameID"))].append(
+                        (e["timestamp"], r["x"] / 100, r["y"] / 100, r["facing"]))
             for side in ("source", "target"):
                 r, i = e.get(side + "Resources"), e.get(side + "ID")
                 if not r or "x" not in r:
@@ -78,6 +95,26 @@ class Run:
                 self.occ.append({"a": a, "k": cnt[a], "t": e["timestamp"]})
         for v in list(self.tracks.values()) + list(self.ntracks.values()):
             v.sort()  # 時刻→x→y の順（stratpos.js も同じ並べ方にしている）
+        for casts in helper_casts.values():
+            casts.sort()
+            run = [casts[0]]
+            for c in casts[1:] + [None]:
+                if c is not None and c[0] - run[-1][0] <= ROT_GAP_MS and math.dist(c[1:3], run[-1][1:3]) < 0.5:
+                    run.append(c)
+                    continue
+                if len(run) >= ROT_MIN_CASTS:
+                    turn = sum((b[3] - a[3] + 314.16) % 628.32 - 314.16 for a, b in zip(run, run[1:]))
+                    if abs(turn) >= ROT_MIN_TURN:
+                        self.rotations.append((run[0][1], run[0][2], run[0][0], run[-1][0], 1 if turn > 0 else -1))
+                if c is not None:
+                    run = [c]
+
+    def rotation_at(self, p, t):
+        """位置 p・時刻 t の見えるオブジェクトの回転方向（+1/-1）。回転していなければ 0"""
+        for x, y, t0, t1, sign in self.rotations:
+            if t0 - ROT_LEAD_MS <= t <= t1 and math.dist(p, (x, y)) <= ROT_NEAR:
+                return sign
+        return 0
 
     def first_death(self):
         return min(self.deaths.values(), default=math.inf)
@@ -96,14 +133,17 @@ class Run:
         return pts, pids
 
     def anchors(self, t):
-        """t 時点のギミックのオブジェクト（基準点） {gameID: [(x, y)]}"""
+        """t 時点のギミックのオブジェクト（基準点） {種類: [(x, y)]}。
+        種類は gameID の文字列。回転しているものは末尾に + / - が付く（例: "17832+"）"""
         out = defaultdict(list)
         for (gid, _, _), tr in self.ntracks.items():
             i = len(tr)
             while i and tr[i - 1][0] > t:
                 i -= 1
             if i and t - tr[i - 1][0] <= ANCHOR_AGE_MS:
-                out[gid].append(tr[i - 1][1:])
+                p = tr[i - 1][1:]
+                sign = self.rotation_at(p, t)
+                out[f"{gid}{'+' if sign > 0 else '-' if sign < 0 else ''}"].append(p)
         return dict(out)
 
 
@@ -209,12 +249,29 @@ def untransform(pts, th, refl, tx, ty):
     return out
 
 
+def flip_kind(k, refl):
+    """左右反転すると回転方向が逆になるので、回転方向つきの種類の + と - を入れ替える"""
+    if refl and k[-1:] in ("+", "-"):
+        return k[:-1] + ("-" if k[-1] == "+" else "+")
+    return k
+
+
+def _rot_mismatch(anc, tanc, refl):
+    """回転方向つきの基準点の数が、観測とテンプレートで合わない数"""
+    obs = Counter()
+    for k, v in anc.items():
+        if k[-1:] in ("+", "-"):
+            obs[flip_kind(k, refl)] += len(v)
+    tmp = Counter({k: len(v) for k, v in tanc.items() if k[-1:] in ("+", "-")})
+    return sum(abs(obs[k] - tmp[k]) for k in set(obs) | set(tmp))
+
+
 def fit(pts, tmpl, anc=None, tanc=None):
     """観測プレイヤー pts（8点以下）をテンプレート tmpl（8点）に重ねる。
-    anc / tanc: 基準点 {gameID: [(x, y)]}。同じ種類どうしが重なるよう重みを付ける。
-    戻り値: {"assign", "res", "cost", "pcost", "aligned", "params"}"""
+    anc / tanc: 基準点 {種類: [(x, y)]}。同じ種類どうしが重なるよう重みを付ける
+    （左右反転のときは回転方向つきの種類の + / - を入れ替えて対応させる）。
+    戻り値: {"assign", "res", "cost", "pcost", "rotpen", "aligned", "params"}"""
     anc, tanc = anc or {}, tanc or {}
-    kinds = [k for k in anc if k in tanc]
     c = CENTER
 
     def evaluate(th, refl, tx, ty):
@@ -223,20 +280,25 @@ def fit(pts, tmpl, anc=None, tanc=None):
         res = {oi: math.dist(q[oi], tmpl[tj]) for oi, tj in pairs}
         cost = sum(min(r, TRUNC) ** 2 for r in res.values())
         apairs = []
-        for k in kinds:
+        for k in anc:
+            tk = flip_kind(k, refl)
+            if tk not in tanc:
+                continue
             qa = transform(anc[k], th, refl, tx, ty)
-            for oi, tj in _assign(qa, tanc[k]):
-                d = math.dist(qa[oi], tanc[k][tj])
+            for oi, tj in _assign(qa, tanc[tk]):
+                d = math.dist(qa[oi], tanc[tk][tj])
                 cost += ANCHOR_W * min(d, TRUNC) ** 2
-                apairs.append((anc[k][oi], tanc[k][tj], d))
-        return q, pairs, res, cost, apairs
+                apairs.append((anc[k][oi], tanc[tk][tj], d))
+        rotpen = ROT_MISMATCH_W * TRUNC ** 2 * _rot_mismatch(anc, tanc, refl)
+        cost += ANCHOR_W * rotpen
+        return q, pairs, res, cost, apairs, rotpen
 
     best = None
     for refl in (False, True):
         for deg in range(0, 360, FIT_ROT_STEP):
             th, tx, ty = math.radians(deg), 0.0, 0.0
             for _ in range(4):
-                q, pairs, res, cost, apairs = evaluate(th, refl, tx, ty)
+                q, pairs, res, cost, apairs, _ = evaluate(th, refl, tx, ty)
                 W = [(pts[oi], tmpl[tj], 1.0) for oi, tj in pairs if res[oi] < TRUNC]
                 W += [(a, b, ANCHOR_W) for a, b, d in apairs if d < TRUNC]
                 if len(W) < 3:
@@ -253,24 +315,25 @@ def fit(pts, tmpl, anc=None, tanc=None):
                 cs, sn = math.cos(th), math.sin(th)
                 tx = qm[0] - (cs * pm[0] - sn * pm[1])
                 ty = qm[1] - (sn * pm[0] + cs * pm[1])
-            q, pairs, res, cost, apairs = evaluate(th, refl, tx, ty)
+            q, pairs, res, cost, apairs, rotpen = evaluate(th, refl, tx, ty)
             if best is None or cost < best["cost"]:
                 asg = [0] * len(pts)
                 for oi, tj in pairs:
                     asg[oi] = tj
                 best = {"assign": asg, "res": [res[i] for i in range(len(pts))], "cost": cost,
-                        "pcost": sum(min(r, TRUNC) ** 2 for r in res.values()),
+                        "pcost": sum(min(r, TRUNC) ** 2 for r in res.values()), "rotpen": rotpen,
                         "aligned": q, "params": (th, refl, tx, ty)}
     return best
 
 
 def rms(fr):
-    return math.sqrt(fr["pcost"] / max(1, len(fr["res"])))
+    """重ね合わせの平均ずれ（型分けに使う）。回転方向が合わない分も足す"""
+    return math.sqrt((fr["pcost"] + fr.get("rotpen", 0)) / max(1, len(fr["res"])))
 
 
 # ---------------------------------------------------------------- 照合
 def _tanchors(tp):
-    return {int(k): [tuple(x) for x in v] for k, v in tp.get("anchors", {}).items()}
+    return {str(k): [tuple(x) for x in v] for k, v in tp.get("anchors", {}).items()}
 
 
 def slot_role(tp, j):
@@ -395,7 +458,10 @@ def _build_template(members, D, samples):
     tmpl = list(samples[med]["pts"])
     kinds = {}  # 基準点：メンバーの大半に同じ数だけ出てくる種類だけ使う
     for k, v in samples[med]["anc"].items():
-        if sum(1 for i in members if len(samples[i]["anc"].get(k, [])) == len(v)) >= 0.8 * len(members):
+        # 左右反転で重なるメンバーは回転方向が逆なので、+ / - を入れ替えた種類でも数える
+        if sum(1 for i in members if len(v) in (len(samples[i]["anc"].get(k, [])),
+                                                len(samples[i]["anc"].get(flip_kind(k, True), []))))\
+                >= 0.8 * len(members):
             kinds[k] = list(v)
 
     def avg(a, old):
@@ -409,7 +475,7 @@ def _build_template(members, D, samples):
             for oi, tj in enumerate(fr["assign"]):
                 acc[tj].append(fr["aligned"][oi])
             for k, v in kinds.items():
-                qa = transform(samples[i]["anc"].get(k, []), *fr["params"])
+                qa = transform(samples[i]["anc"].get(flip_kind(k, fr["params"][1]), []), *fr["params"])
                 for oi, tj in _assign(qa, v):
                     aacc[k][tj].append(qa[oi])
         tmpl = [avg(a, tmpl[k]) for k, a in enumerate(acc)]
