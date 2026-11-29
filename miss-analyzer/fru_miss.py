@@ -766,6 +766,8 @@ def render_strat(st, players):
     h.append("<table><tr><th>時間</th><th>フェーズ</th><th>ギミック</th><th>プレイヤー</th><th>内容</th></tr>")
     for r in st["rows"]:
         what = (f"担当位置から {r['dev']:.1f} ヤルム（クリアでは {r['lim']:.1f} 以内）" if r["kind"] == "pos" else
+                f"誘導位置（回転方向に合った側）から {r['dev']:.1f} ヤルム（クリアでは {r['lim']:.1f} 以内）"
+                if r["kind"] == "bait" else
                 f"普段は{stratpos.ROLE_NAMES[r['slot_role']]}が立つ位置にいた（担当違いの可能性）")
         a = players[r["pid"]]
         h.append(f"<tr><td>{r['time']}</td><td>{esc(r['phase'])}</td><td>{esc(r['mech'])}</td>"

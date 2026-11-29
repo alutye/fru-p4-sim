@@ -31,7 +31,13 @@ ROT_MIN_CASTS = 3          # 回転とみなすのに必要な発射数
 ROT_MIN_TURN = 30          # 向きの変化の合計がこれ以上（1/100ラジアン）なら回転とみなす
 ROT_NEAR = 1.0             # 補助オブジェクトと見えるオブジェクトがこの距離以内なら同じもの（ヤルム）
 ROT_LEAD_MS = 10000        # 回転が始まるこの時間前から回転方向つきで扱う（誘導はビームが回り始める前）
-ROT_MISMATCH_W = 3.0       # 回転方向が合わない基準点1つあたりのコスト（ANCHOR_W 倍の TRUNC^2）
+# 回転するオブジェクトの誘導役：オブジェクトに一番近い人。その位置を、オブジェクトから見た
+# 「外向き（フィールド中心→オブジェクト）」と「回転方向」の座標で学習する（1つのオブジェクトにつき、
+# 回転方向ごとに1か所）。全体のテンプレートより優先して担当位置にする
+ROT_BAIT_NEAR = 5.0        # オブジェクトからこの距離以内の一番近い人を誘導役とみなす（ヤルム）
+ROT_BAIT_MIN_N = 10        # 学習に必要な誘導の件数
+ROT_BAIT_TIGHT = 2.0       # 誘導位置のばらつき（90%点）がこれ以下なら使う（ヤルム）
+ROT_BAIT_MIN_DEV = 1.5     # 誘導役のずれは、ばらつき（90%点）+ 0.5 かこの値の大きい方を超えたら「ずれ」
 
 # 照合の閾値
 MIN_DEV = 3.0              # これ未満のずれは無視（ヤルム）
@@ -132,19 +138,29 @@ class Run:
                 pids.append(pid)
         return pts, pids
 
-    def anchors(self, t):
-        """t 時点のギミックのオブジェクト（基準点） {種類: [(x, y)]}。
-        種類は gameID の文字列。回転しているものは末尾に + / - が付く（例: "17832+"）"""
-        out = defaultdict(list)
+    def _objects(self, t):
         for (gid, _, _), tr in self.ntracks.items():
             i = len(tr)
             while i and tr[i - 1][0] > t:
                 i -= 1
             if i and t - tr[i - 1][0] <= ANCHOR_AGE_MS:
-                p = tr[i - 1][1:]
-                sign = self.rotation_at(p, t)
-                out[f"{gid}{'+' if sign > 0 else '-' if sign < 0 else ''}"].append(p)
+                yield str(gid), tr[i - 1][1:]
+
+    def anchors(self, t):
+        """t 時点のギミックのオブジェクト（基準点） {種類(gameID の文字列): [(x, y)]}"""
+        out = defaultdict(list)
+        for kind, p in self._objects(t):
+            out[kind].append(p)
         return dict(out)
+
+    def rot_anchors(self, t):
+        """t 時点で回転しているオブジェクト（砂時計など） [(種類, (x, y), +1/-1)]"""
+        out = []
+        for kind, p in self._objects(t):
+            sign = self.rotation_at(p, t)
+            if sign:
+                out.append((kind, p, sign))
+        return out
 
 
 def pos_at(track, t):
@@ -249,29 +265,12 @@ def untransform(pts, th, refl, tx, ty):
     return out
 
 
-def flip_kind(k, refl):
-    """左右反転すると回転方向が逆になるので、回転方向つきの種類の + と - を入れ替える"""
-    if refl and k[-1:] in ("+", "-"):
-        return k[:-1] + ("-" if k[-1] == "+" else "+")
-    return k
-
-
-def _rot_mismatch(anc, tanc, refl):
-    """回転方向つきの基準点の数が、観測とテンプレートで合わない数"""
-    obs = Counter()
-    for k, v in anc.items():
-        if k[-1:] in ("+", "-"):
-            obs[flip_kind(k, refl)] += len(v)
-    tmp = Counter({k: len(v) for k, v in tanc.items() if k[-1:] in ("+", "-")})
-    return sum(abs(obs[k] - tmp[k]) for k in set(obs) | set(tmp))
-
-
 def fit(pts, tmpl, anc=None, tanc=None):
     """観測プレイヤー pts（8点以下）をテンプレート tmpl（8点）に重ねる。
-    anc / tanc: 基準点 {種類: [(x, y)]}。同じ種類どうしが重なるよう重みを付ける
-    （左右反転のときは回転方向つきの種類の + / - を入れ替えて対応させる）。
-    戻り値: {"assign", "res", "cost", "pcost", "rotpen", "aligned", "params"}"""
+    anc / tanc: 基準点 {種類: [(x, y)]}。同じ種類どうしが重なるよう重みを付ける。
+    戻り値: {"assign", "res", "cost", "pcost", "aligned", "params"}"""
     anc, tanc = anc or {}, tanc or {}
+    kinds = [k for k in anc if k in tanc]
     c = CENTER
 
     def evaluate(th, refl, tx, ty):
@@ -280,25 +279,20 @@ def fit(pts, tmpl, anc=None, tanc=None):
         res = {oi: math.dist(q[oi], tmpl[tj]) for oi, tj in pairs}
         cost = sum(min(r, TRUNC) ** 2 for r in res.values())
         apairs = []
-        for k in anc:
-            tk = flip_kind(k, refl)
-            if tk not in tanc:
-                continue
+        for k in kinds:
             qa = transform(anc[k], th, refl, tx, ty)
-            for oi, tj in _assign(qa, tanc[tk]):
-                d = math.dist(qa[oi], tanc[tk][tj])
+            for oi, tj in _assign(qa, tanc[k]):
+                d = math.dist(qa[oi], tanc[k][tj])
                 cost += ANCHOR_W * min(d, TRUNC) ** 2
-                apairs.append((anc[k][oi], tanc[tk][tj], d))
-        rotpen = ROT_MISMATCH_W * TRUNC ** 2 * _rot_mismatch(anc, tanc, refl)
-        cost += ANCHOR_W * rotpen
-        return q, pairs, res, cost, apairs, rotpen
+                apairs.append((anc[k][oi], tanc[k][tj], d))
+        return q, pairs, res, cost, apairs
 
     best = None
     for refl in (False, True):
         for deg in range(0, 360, FIT_ROT_STEP):
             th, tx, ty = math.radians(deg), 0.0, 0.0
             for _ in range(4):
-                q, pairs, res, cost, apairs, _ = evaluate(th, refl, tx, ty)
+                q, pairs, res, cost, apairs = evaluate(th, refl, tx, ty)
                 W = [(pts[oi], tmpl[tj], 1.0) for oi, tj in pairs if res[oi] < TRUNC]
                 W += [(a, b, ANCHOR_W) for a, b, d in apairs if d < TRUNC]
                 if len(W) < 3:
@@ -315,20 +309,19 @@ def fit(pts, tmpl, anc=None, tanc=None):
                 cs, sn = math.cos(th), math.sin(th)
                 tx = qm[0] - (cs * pm[0] - sn * pm[1])
                 ty = qm[1] - (sn * pm[0] + cs * pm[1])
-            q, pairs, res, cost, apairs, rotpen = evaluate(th, refl, tx, ty)
+            q, pairs, res, cost, apairs = evaluate(th, refl, tx, ty)
             if best is None or cost < best["cost"]:
                 asg = [0] * len(pts)
                 for oi, tj in pairs:
                     asg[oi] = tj
                 best = {"assign": asg, "res": [res[i] for i in range(len(pts))], "cost": cost,
-                        "pcost": sum(min(r, TRUNC) ** 2 for r in res.values()), "rotpen": rotpen,
+                        "pcost": sum(min(r, TRUNC) ** 2 for r in res.values()),
                         "aligned": q, "params": (th, refl, tx, ty)}
     return best
 
 
 def rms(fr):
-    """重ね合わせの平均ずれ（型分けに使う）。回転方向が合わない分も足す"""
-    return math.sqrt((fr["pcost"] + fr.get("rotpen", 0)) / max(1, len(fr["res"])))
+    return math.sqrt(fr["pcost"] / max(1, len(fr["res"])))
 
 
 # ---------------------------------------------------------------- 照合
@@ -374,6 +367,33 @@ RANGE_MIN = 0.8           # 図の点線の〇（クリアの人の9割が立っ
 EXPECTED_NEAR_MS = 1500   # 立ち位置図の時刻からこの範囲に学習済みのギミックがあれば担当位置を重ねる
 
 
+def _local_frame(a, sign):
+    """回転するオブジェクト a から見た座標軸：u=外向き（中心→a）、v=回転方向に90°"""
+    dx, dy = a[0] - CENTER[0], a[1] - CENTER[1]
+    n = math.hypot(dx, dy) or 1.0
+    u = (dx / n, dy / n)
+    v = (-u[1] * sign, u[0] * sign)
+    return u, v
+
+
+def _rot_baits(cp, run, t, pts, pids):
+    """回転するオブジェクトの誘導役（一番近い人）と、学習済みの誘導位置。
+    戻り値: [(誘導役の番号 i, 誘導位置 (x, y, 範囲の半径), ずれ, 許容)]"""
+    rb = cp.get("rot_bait") or {}
+    out = []
+    for kind, a, sign in run.rot_anchors(t):
+        if kind not in rb or not pts:
+            continue
+        i = min(range(len(pts)), key=lambda k: math.dist(pts[k], a))
+        if math.dist(pts[i], a) > ROT_BAIT_NEAR:
+            continue
+        (lu, lv), r = rb[kind]["offset"], rb[kind]["p90"]
+        u, v = _local_frame(a, sign)
+        spot = (a[0] + lu * u[0] + lv * v[0], a[1] + lu * u[1] + lv * v[1])
+        out.append((i, (spot[0], spot[1], max(RANGE_MIN, r)), math.dist(pts[i], spot), max(ROT_BAIT_MIN_DEV, r + 0.5)))
+    return out
+
+
 def expected_at(templates, run, t):
     """時刻 t の立ち位置図に重ねる「野良主流の担当位置（クリアログの平均）」。
     t の近くで当たった学習済みのギミックがあれば {pid: (x, y, 範囲の半径)} を返す（最初の死亡より後でもよい）。"""
@@ -389,6 +409,8 @@ def expected_at(templates, run, t):
     if len(pts) < 3:
         return None
     _, _, expected = _match(cp, run, tc, pts, pids)
+    for i, spot, _, _ in _rot_baits(cp, run, tc, pts, pids):
+        expected[i] = spot   # 回転するオブジェクトの誘導役は、回転方向に合った誘導位置にする
     return dict(zip(pids, expected))
 
 
@@ -413,7 +435,15 @@ def check_run(templates, run):
         best, res, expected = _match(cp, run, t, pts, pids)
         tp, asg = best["tp"], best["asg"]
         flags = []
+        baits = {i: (spot, dev, lim) for i, spot, dev, lim in _rot_baits(cp, run, t, pts, pids)}
         for i, j in enumerate(asg):
+            if i in baits:
+                # 回転するオブジェクトの誘導役は、回転方向に合った誘導位置と比べる
+                spot, dev, lim = baits[i]
+                expected[i] = spot
+                if dev > lim:
+                    flags.append({"pid": pids[i], "kind": "bait", "dev": dev, "lim": lim})
+                continue
             lim = max(MIN_DEV, tp["p90"][j] + SPREAD_K)
             if res[i] > lim:
                 flags.append({"pid": pids[i], "kind": "pos", "dev": res[i], "lim": lim})
@@ -458,10 +488,7 @@ def _build_template(members, D, samples):
     tmpl = list(samples[med]["pts"])
     kinds = {}  # 基準点：メンバーの大半に同じ数だけ出てくる種類だけ使う
     for k, v in samples[med]["anc"].items():
-        # 左右反転で重なるメンバーは回転方向が逆なので、+ / - を入れ替えた種類でも数える
-        if sum(1 for i in members if len(v) in (len(samples[i]["anc"].get(k, [])),
-                                                len(samples[i]["anc"].get(flip_kind(k, True), []))))\
-                >= 0.8 * len(members):
+        if sum(1 for i in members if len(samples[i]["anc"].get(k, [])) == len(v)) >= 0.8 * len(members):
             kinds[k] = list(v)
 
     def avg(a, old):
@@ -475,7 +502,7 @@ def _build_template(members, D, samples):
             for oi, tj in enumerate(fr["assign"]):
                 acc[tj].append(fr["aligned"][oi])
             for k, v in kinds.items():
-                qa = transform(samples[i]["anc"].get(flip_kind(k, fr["params"][1]), []), *fr["params"])
+                qa = transform(samples[i]["anc"].get(k, []), *fr["params"])
                 for oi, tj in _assign(qa, v):
                     aacc[k][tj].append(qa[oi])
         tmpl = [avg(a, tmpl[k]) for k, a in enumerate(acc)]
@@ -511,6 +538,7 @@ def learn_checkpoint(key, hits, runs, names):
     name = names.get(a, str(a))
     if len(samples) < MIN_SUPPORT:
         return None, f"{name}#{k}: クリアのデータ不足"
+    rot_bait, rot_log = _learn_rot_bait(hits, runs)
     groups, D = _cluster(samples)
     tmpls = [_build_template(g, D, samples) for g in sorted(groups, key=len, reverse=True) if len(g) >= MIN_SUPPORT]
     tight = [t for t in tmpls if statistics.median(t["spread"]) <= TIGHT]
@@ -520,7 +548,37 @@ def learn_checkpoint(key, hits, runs, names):
            ("" if tight else " → 不採用"))
     if not tight:
         return None, log
-    return {"ability": a, "occurrence": k, "name": name, "time": round(rel, 1), "templates": tight}, log
+    cp = {"ability": a, "occurrence": k, "name": name, "time": round(rel, 1), "templates": tight}
+    if rot_bait:
+        cp["rot_bait"] = rot_bait
+    return cp, log + rot_log
+
+
+def _learn_rot_bait(hits, runs):
+    """回転するオブジェクトの誘導役の位置を、オブジェクトから見た座標（外向き・回転方向）で集める"""
+    offs = defaultdict(list)
+    for ri, t in hits:
+        r = runs[ri]
+        pts, _ = r.snapshot(t)
+        for kind, a, sign in r.rot_anchors(t):
+            if not pts:
+                continue
+            p = min(pts, key=lambda q: math.dist(q, a))
+            if math.dist(p, a) > ROT_BAIT_NEAR:
+                continue
+            u, v = _local_frame(a, sign)
+            d = (p[0] - a[0], p[1] - a[1])
+            offs[kind].append((d[0] * u[0] + d[1] * u[1], d[0] * v[0] + d[1] * v[1]))
+    out, log = {}, ""
+    for kind, v in offs.items():
+        m = (statistics.mean(x for x, _ in v), statistics.mean(y for _, y in v))
+        dev = sorted(math.dist(x, m) for x in v)
+        p90 = dev[int(0.9 * (len(dev) - 1))]
+        ok = len(v) >= ROT_BAIT_MIN_N and p90 <= ROT_BAIT_TIGHT
+        log += f" ／ 回転する{kind}の誘導位置 {len(v)}件 外向き{m[0]:+.1f}y 回転方向{m[1]:+.1f}y ばらつき{p90:.1f}y" + ("" if ok else "（不採用）")
+        if ok:
+            out[kind] = {"offset": [round(m[0], 2), round(m[1], 2)], "p90": round(p90, 2), "n": len(v)}
+    return out, log
 
 
 def checkpoint_keys(runs, names):

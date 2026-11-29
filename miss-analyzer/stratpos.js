@@ -11,7 +11,8 @@ const StratPos = (() => {
   const ANCHOR_AGE_MS = 2500;
   const POS_MAX_AGE_MS = 3000;
   // 回転するギミック（P3 時間圧縮の砂時計など）。stratpos.py の ROT_* と同じ
-  const ROT_GAP_MS = 2500, ROT_MIN_CASTS = 3, ROT_MIN_TURN = 30, ROT_NEAR = 1.0, ROT_LEAD_MS = 10000, ROT_MISMATCH_W = 3.0;
+  const ROT_GAP_MS = 2500, ROT_MIN_CASTS = 3, ROT_MIN_TURN = 30, ROT_NEAR = 1.0, ROT_LEAD_MS = 10000;
+  const ROT_BAIT_NEAR = 5.0, ROT_BAIT_MIN_DEV = 1.5;  // 回転するオブジェクトの誘導役（stratpos.py と同じ）
   const pmod = (a, m) => ((a % m) + m) % m;  // Python の % と同じ（負にならない）
   const MIN_DEV = 3.0;
   const SPREAD_K = 1.5;
@@ -103,18 +104,48 @@ const StratPos = (() => {
     return { pts, pids };
   }
 
-  function anchors(run, t) {
-    const out = {};
+  function objects(run, t) {
+    const out = [];
     for (const [key, tr] of run.ntracks) {
       let i = tr.length;
       while (i && tr[i - 1][0] > t) i--;
-      if (i && t - tr[i - 1][0] <= ANCHOR_AGE_MS) {
-        const p = [tr[i - 1][1], tr[i - 1][2]];
-        // 回転しているオブジェクトは種類の末尾に + / - を付ける（例: "17832+"）
-        const rot = run.rotations.find(([x, y, t0, t1]) => t0 - ROT_LEAD_MS <= t && t <= t1 && Math.hypot(p[0] - x, p[1] - y) <= ROT_NEAR);
-        const kind = key.split(":")[0] + (rot ? (rot[4] > 0 ? "+" : "-") : "");
-        (out[kind] = out[kind] || []).push(p);
-      }
+      if (i && t - tr[i - 1][0] <= ANCHOR_AGE_MS) out.push([key.split(":")[0], [tr[i - 1][1], tr[i - 1][2]]]);
+    }
+    return out;
+  }
+  function anchors(run, t) {
+    const out = {};
+    for (const [kind, p] of objects(run, t)) (out[kind] = out[kind] || []).push(p);
+    return out;
+  }
+  // t 時点で回転しているオブジェクト（砂時計など） [[種類, [x, y], +1/-1]]
+  function rotAnchors(run, t) {
+    const out = [];
+    for (const [kind, p] of objects(run, t)) {
+      const rot = run.rotations.find(([x, y, t0, t1]) => t0 - ROT_LEAD_MS <= t && t <= t1 && Math.hypot(p[0] - x, p[1] - y) <= ROT_NEAR);
+      if (rot) out.push([kind, p, rot[4]]);
+    }
+    return out;
+  }
+  // 回転するオブジェクト a から見た座標軸：u=外向き（中心→a）、v=回転方向に90°
+  function localFrame(a, sign) {
+    const dx = a[0] - CENTER[0], dy = a[1] - CENTER[1], n = Math.hypot(dx, dy) || 1;
+    const u = [dx / n, dy / n];
+    return [u, [-u[1] * sign, u[0] * sign]];
+  }
+  // 回転するオブジェクトの誘導役（一番近い人）と学習済みの誘導位置 [[番号, [x, y, 半径], ずれ, 許容]]
+  function rotBaits(cp, run, t, pts) {
+    const rb = cp.rot_bait || {};
+    const out = [];
+    for (const [kind, a, sign] of rotAnchors(run, t)) {
+      if (!(kind in rb) || !pts.length) continue;
+      let i = 0;
+      pts.forEach((p, k) => { if (dist(p, a) < dist(pts[i], a)) i = k; });
+      if (dist(pts[i], a) > ROT_BAIT_NEAR) continue;
+      const [lu, lv] = rb[kind].offset, r = rb[kind].p90;
+      const [u, v] = localFrame(a, sign);
+      const spot = [a[0] + lu * u[0] + lv * v[0], a[1] + lu * u[1] + lv * v[1]];
+      out.push([i, [spot[0], spot[1], Math.max(RANGE_MIN, r)], dist(pts[i], spot), Math.max(ROT_BAIT_MIN_DEV, r + 0.5)]);
     }
     return out;
   }
@@ -177,19 +208,8 @@ const StratPos = (() => {
     });
   }
 
-  // 左右反転すると回転方向が逆になるので、回転方向つきの種類の + と - を入れ替える
-  const flipKind = (k, refl) => (refl && (k.endsWith("+") || k.endsWith("-")) ? k.slice(0, -1) + (k.endsWith("+") ? "-" : "+") : k);
-  const isRot = (k) => k.endsWith("+") || k.endsWith("-");
-  function rotMismatch(anc, tanc, refl) {
-    const obs = new Map(), tmp = new Map();
-    for (const [k, v] of Object.entries(anc)) if (isRot(k)) obs.set(flipKind(k, refl), (obs.get(flipKind(k, refl)) || 0) + v.length);
-    for (const [k, v] of Object.entries(tanc)) if (isRot(k)) tmp.set(k, v.length);
-    let n = 0;
-    for (const k of new Set([...obs.keys(), ...tmp.keys()])) n += Math.abs((obs.get(k) || 0) - (tmp.get(k) || 0));
-    return n;
-  }
-
   function fit(pts, tmpl, anc, tanc) {
+    const kinds = Object.keys(anc).filter((k) => k in tanc);
     const c = CENTER;
     const evaluate = (th, refl, tx, ty) => {
       const q = transform(pts, th, refl, tx, ty);
@@ -198,17 +218,14 @@ const StratPos = (() => {
       let cost = 0;
       for (const r of res.values()) cost += Math.min(r, TRUNC) ** 2;
       const apairs = [];
-      for (const k of Object.keys(anc)) {
-        const tk = flipKind(k, refl);
-        if (!(tk in tanc)) continue;
+      for (const k of kinds) {
         const qa = transform(anc[k], th, refl, tx, ty);
-        for (const [oi, tj] of assign(qa, tanc[tk])) {
-          const d = dist(qa[oi], tanc[tk][tj]);
+        for (const [oi, tj] of assign(qa, tanc[k])) {
+          const d = dist(qa[oi], tanc[k][tj]);
           cost += ANCHOR_W * Math.min(d, TRUNC) ** 2;
-          apairs.push([anc[k][oi], tanc[tk][tj], d]);
+          apairs.push([anc[k][oi], tanc[k][tj], d]);
         }
       }
-      cost += ANCHOR_W * ROT_MISMATCH_W * TRUNC ** 2 * rotMismatch(anc, tanc, refl);
       return { q, pairs, res, cost, apairs };
     };
     let best = null;
@@ -272,7 +289,15 @@ const StratPos = (() => {
       const { best, res, expected } = match(cp, run, t, pts, pids);
       const { tp, asg } = best;
       const flags = [];
+      const baits = new Map(rotBaits(cp, run, t, pts).map(([i, spot, dev, lim]) => [i, { spot, dev, lim }]));
       asg.forEach((j, i) => {
+        if (baits.has(i)) {
+          // 回転するオブジェクトの誘導役は、回転方向に合った誘導位置と比べる
+          const b = baits.get(i);
+          expected[i] = b.spot;
+          if (b.dev > b.lim) flags.push({ pid: pids[i], kind: "bait", dev: b.dev, lim: b.lim });
+          return;
+        }
         const lim = Math.max(MIN_DEV, tp.p90[j] + SPREAD_K);
         if (res[i] > lim) flags.push({ pid: pids[i], kind: "pos", dev: res[i], lim });
         else if (best.sr[j] && best.sr[j] !== roles[i]) flags.push({ pid: pids[i], kind: "role", slotRole: best.sr[j], dev: res[i] });
@@ -321,6 +346,7 @@ const StratPos = (() => {
     const { pts, pids } = snapshot(run, near.tc);
     if (pts.length < 3) return null;
     const { expected } = match(near.cp, run, near.tc, pts, pids);
+    for (const [i, spot] of rotBaits(near.cp, run, near.tc, pts)) expected[i] = spot;  // 誘導役は回転方向に合った誘導位置
     return new Map(pids.map((p, i) => [p, expected[i]]));
   }
 
