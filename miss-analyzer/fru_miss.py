@@ -37,6 +37,13 @@ CONFIG_PATH = HERE / "fflogs_config.json"
 # 野良主流の立ち位置テンプレート（strat_learn.py で作る）。無ければ立ち位置チェックはしない
 STRAT_PATH = HERE / "strat_templates.json"
 STRAT_MAP_MAX = 6   # 立ち位置ずれの図を1プルに何枚まで描くか
+# 立ち位置図の背景に敷く床の画像（真上から見たもの）。matora さんの ff14sst の画像を直接読み込む
+# （このリポジトリには入れない）。画像は 1440px 四方で、円の縁（713px）がフィールドの半径20ヤルム
+FLOOR_ENCOUNTER = 1079   # 絶もうひとつの未来
+FLOOR_BASE = "https://matora.xyz/ff14sst/sst_contents/image/floor/ex_eden/"
+FLOOR_BY_PHASE = {1: "E11s-Arena.png", 2: "E08s-Arena.png", 3: "E12s-P2-Arena.png",
+                  4: "E12s-P2-Arena.png", 5: "E12s-P1-Arena.png"}
+FLOOR_HALF = 20 * 720 / 713   # 画像の中心から端までの長さ（ヤルム）
 STRAT_CIRCLE_R = 1.0  # 立ち位置図の点線の〇（野良主流の担当位置）の半径（ヤルム。全員同じ大きさ）
 
 # ミスの目印になるデバフ（日本語 / 英語どちらのログでも拾えるように両方）
@@ -219,6 +226,25 @@ def load_strat():
     return json.loads(STRAT_PATH.read_text(encoding="utf-8"))
 
 
+def floor_url(fight, t):
+    """時刻 t のフェーズの床の画像の URL（対応していないボスなら None）"""
+    if fight.get("encounterID") != FLOOR_ENCOUNTER:
+        return None
+    ph = 1
+    for x in fight.get("phaseTransitions") or []:
+        if x["startTime"] <= t:
+            ph = x["id"]
+    return FLOOR_BASE + FLOOR_BY_PHASE[ph] if ph in FLOOR_BY_PHASE else None
+
+
+def floor_svg(url, X, Y, k):
+    """立ち位置図の背景の床（フィールド中心 x=100, y=100 に合わせて敷く）"""
+    if not url:
+        return ""
+    return (f"<image href='{esc(url)}' x='{X(100 - FLOOR_HALF):.1f}' y='{Y(100 - FLOOR_HALF):.1f}' "
+            f"width='{2 * FLOOR_HALF * k:.1f}' height='{2 * FLOOR_HALF * k:.1f}' opacity='.8' preserveAspectRatio='none'/>")
+
+
 def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
     """野良主流のクリアログから作ったテンプレートと、このプルの立ち位置を比べる。
     snaps（死亡の瞬間の立ち位置図）には、近くに学習済みのギミックがあれば担当位置（"expected"）を付ける"""
@@ -351,6 +377,8 @@ def analyze(api, code, fight_sel, cfg):
         if strat_tm and strat_tm.get("encounterID") == f["encounterID"]:
             print("      野良主流の立ち位置と比較中…")
             strat = check_strat(api, code, f, strat_tm, players, npcs, abil, phase_at, snaps)
+        for sn in snaps + ((strat or {}).get("snaps") or []):
+            sn["floor"] = floor_url(f, sn["t"])
 
         debuff_rows = []
         for e in sorted(debuffs, key=lambda e: e["timestamp"]):
@@ -588,6 +616,7 @@ def render_snapshot(snap, players):
     g = [f"<svg viewBox='0 0 {W} {W}' width='{W}' height='{W}' class='map' role='img' "
          f"aria-label='{esc(snap['time'])} {esc(snap['ability'])} 時点の立ち位置'>",
          f"<rect width='{W}' height='{W}' fill='#101116'/>",
+         floor_svg(snap.get("floor"), X, Y, k),
          f"<circle cx='{X(cx):.1f}' cy='{Y(cy):.1f}' r='{20 * k:.1f}' fill='none' stroke='#2f3240'/>",
          f"<line x1='{X(cx):.1f}' y1='0' x2='{X(cx):.1f}' y2='{W}' stroke='#22242e'/>",
          f"<line x1='0' y1='{Y(cy):.1f}' x2='{W}' y2='{Y(cy):.1f}' stroke='#22242e'/>",
@@ -797,6 +826,7 @@ def render_strat_map(r, players):
     g = [f"<svg viewBox='0 0 {W} {W}' width='{W}' height='{W}' class='map' role='img' "
          f"aria-label='{esc(r['time'])} {esc(r['mech'])} の立ち位置'>",
          f"<rect width='{W}' height='{W}' fill='#101116'/>",
+         floor_svg(r.get("floor"), X, Y, k),
          f"<circle cx='{X(cx):.1f}' cy='{Y(cy):.1f}' r='{20 * k:.1f}' fill='none' stroke='#2f3240'/>",
          f"<line x1='{X(cx):.1f}' y1='0' x2='{X(cx):.1f}' y2='{W}' stroke='#22242e'/>",
          f"<line x1='0' y1='{Y(cy):.1f}' x2='{W}' y2='{Y(cy):.1f}' stroke='#22242e'/>",

@@ -174,7 +174,25 @@ async function fetchAllEvents(code, fight) {
 
 // 野良主流の立ち位置テンプレート（strat_learn.py で作る）。無ければ立ち位置チェックはしない
 const STRAT_MAP_MAX = 6;
-const STRAT_CIRCLE_R = 1.0;  // 立ち位置図の点線の〇（野良主流の担当位置）の半径（ヤルム。全員同じ大きさ）
+const STRAT_CIRCLE_R = 1.0;
+// 立ち位置図の背景に敷く床の画像（真上から見たもの）。matora さんの ff14sst の画像を直接読み込む
+// （このリポジトリには入れない）。画像は 1440px 四方で、円の縁（713px）がフィールドの半径20ヤルム
+const FLOOR_ENCOUNTER = 1079;  // 絶もうひとつの未来
+const FLOOR_BASE = "https://matora.xyz/ff14sst/sst_contents/image/floor/ex_eden/";
+const FLOOR_BY_PHASE = { 1: "E11s-Arena.png", 2: "E08s-Arena.png", 3: "E12s-P2-Arena.png", 4: "E12s-P2-Arena.png", 5: "E12s-P1-Arena.png" };
+const FLOOR_HALF = 20 * 720 / 713;  // 画像の中心から端までの長さ（ヤルム）
+function floorUrl(fight, t) {
+  if (fight.encounterID !== FLOOR_ENCOUNTER) return null;
+  let ph = 1;
+  for (const x of fight.phaseTransitions || []) if (x.startTime <= t) ph = x.id;
+  return FLOOR_BY_PHASE[ph] ? FLOOR_BASE + FLOOR_BY_PHASE[ph] : null;
+}
+// 立ち位置図の背景の床（フィールド中心 x=100, y=100 に合わせて敷く）
+function floorSvg(url, X, Y, k) {
+  if (!url) return "";
+  return `<image href="${esc(url)}" x="${X(100 - FLOOR_HALF)}" y="${Y(100 - FLOOR_HALF)}" ` +
+    `width="${(2 * FLOOR_HALF * k).toFixed(1)}" height="${(2 * FLOOR_HALF * k).toFixed(1)}" opacity=".8" preserveAspectRatio="none"/>`;
+}  // 立ち位置図の点線の〇（野良主流の担当位置）の半径（ヤルム。全員同じ大きさ）
 let stratTemplates;
 async function loadStrat() {
   if (stratTemplates === undefined) {
@@ -333,6 +351,7 @@ async function analyze(code, fightSel) {
       status(`プル #${f.id} の立ち位置を野良主流と比較中…（${i + 1}/${fights.length}）`);
       strat = await checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps);
     }
+    for (const s of [...snaps, ...((strat && strat.snaps) || [])]) s.floor = floorUrl(f, s.t);
     pulls.push({
       id: f.id, kill: f.kill, percent: f.fightPercentage, duration: mmss(f.endTime - f.startTime),
       lastPhase: (phaseNames[f.encounterID] || {})[f.lastPhase] || "",
@@ -490,6 +509,7 @@ function renderSnapshot(snap, players) {
   const X = (x) => ((x - cx + half) * k).toFixed(1), Y = (y) => ((y - cy + half) * k).toFixed(1);
   const g = [`<svg viewBox="0 0 ${W} ${W}" class="map" role="img" aria-label="${esc(snap.time)} ${esc(snap.ability)} 時点の立ち位置">`,
     `<rect width="${W}" height="${W}" fill="var(--map-bg)"/>`,
+    floorSvg(snap.floor, X, Y, k),
     `<circle cx="${X(cx)}" cy="${Y(cy)}" r="${(20 * k).toFixed(1)}" fill="none" stroke="var(--map-line)"/>`,
     `<line x1="${X(cx)}" y1="0" x2="${X(cx)}" y2="${W}" stroke="var(--map-grid)"/>`,
     `<line x1="0" y1="${Y(cy)}" x2="${W}" y2="${Y(cy)}" stroke="var(--map-grid)"/>`,
@@ -576,6 +596,7 @@ function renderStratMap(r, players) {
   const X = (x) => ((x - cx + half) * k).toFixed(1), Y = (y) => ((y - cy + half) * k).toFixed(1);
   const g = [`<svg viewBox="0 0 ${W} ${W}" class="map" role="img" aria-label="${esc(r.time)} ${esc(r.mech)} の立ち位置">`,
     `<rect width="${W}" height="${W}" fill="var(--map-bg)"/>`,
+    floorSvg(r.floor, X, Y, k),
     `<circle cx="${X(cx)}" cy="${Y(cy)}" r="${(20 * k).toFixed(1)}" fill="none" stroke="var(--map-line)"/>`,
     `<line x1="${X(cx)}" y1="0" x2="${X(cx)}" y2="${W}" stroke="var(--map-grid)"/>`,
     `<line x1="0" y1="${Y(cy)}" x2="${W}" y2="${Y(cy)}" stroke="var(--map-grid)"/>`,
