@@ -29,6 +29,8 @@ https://alutye.github.io/fru-sim/miss-analyzer/ を開いてURLを貼り「解�
 2. 表示された Client ID を `config.js` の `FFLOGS_CLIENT_ID` に書いてコミット
    （Public Client の ID は公開されて問題ない値です）
 3. GitHub Pages（main ブランチ）で公開
+4. `miss.js` / `stratpos.js` / `strat_templates.json` などを更新したときは、`index.html` の
+   `APP_VERSION` と `?v=` の値を変える（変えないと、見る人のブラウザに古いファイルが残ることがあります）
 
 ## Python版の使い方
 1. Python 3 を入れておく（追加ライブラリは不要）

@@ -14,6 +14,7 @@ const StratPos = (() => {
   const SPREAD_K = 1.5;
   const ROLE_MAJ = 0.85;
   const ROLE_PEN = 4.0;
+  const SAME_MOMENT_MS = 1000;  // これ以内に当たった別の技のチェックポイントは同じ立ち位置なので1つだけ見る
   const GROUP_MIN = 4;   // 1か所でこの人数以上ずれていたら「パーティ全体の配置が違う」として個人に数えない
   const CENTER = [100, 100];
   const TANKS = new Set(["Paladin", "Warrior", "DarkKnight", "Gunbreaker"]);
@@ -218,11 +219,13 @@ const StratPos = (() => {
     const out = [];
     const occ = new Map(run.occ.map((o) => [`${o.a}:${o.k}`, o.t]));
     const fd = Math.min(Infinity, ...run.deaths.values());
+    const seen = [];  // 比べた時刻（同じ瞬間の別の技で二重に数えないため）
     for (const cp of templates.checkpoints) {
       const t = occ.get(`${cp.ability}:${cp.occurrence}`);
-      if (t == null || t > fd) continue;
+      if (t == null || t > fd || seen.some((s) => Math.abs(t - s) <= SAME_MOMENT_MS)) continue;
       const { pts, pids } = snapshot(run, t);
       if (pts.length < 6) continue;
+      seen.push(t);
       const anc = anchors(run, t);
       const roles = pids.map((p) => roleType(run.players.get(p).subType));
       let best = null;

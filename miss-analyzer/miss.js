@@ -178,7 +178,7 @@ let stratTemplates;
 async function loadStrat() {
   if (stratTemplates === undefined) {
     try {
-      const r = await fetch("strat_templates.json", { cache: "no-cache" });
+      const r = await fetch(`strat_templates.json?v=${encodeURIComponent(window.APP_VERSION || "")}`, { cache: "no-cache" });
       stratTemplates = r.ok ? await r.json() : null;
     } catch { stratTemplates = null; }
   }
