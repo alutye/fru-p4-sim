@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FF Logs ミス解析</title>
+<style>
+:root{
+  --bg:#f6f6f8; --panel:#fff; --text:#1d1e24; --muted:#6b6b78; --line:#e2e2e8; --head:#f0f0f4;
+  --accent:#3b6fe0; --bad:#d63447; --warn:#b07800; --kill:#1f9d55; --wipe:#d63447; --tag:#ececf2;
+  --map-bg:#101116; --map-line:#2f3240; --map-grid:#22242e;
+  --tank:#5b8def; --healer:#4fc27a; --dps:#e0606c; --boss:#b48cf2; --mirror:#7fd4f0; --bait:#f0c060; --dead:#ff3b4e;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#15161b; --panel:#1c1d24; --text:#e6e6ea; --muted:#8a8a96; --line:#2a2c35; --head:#22232b;
+    --accent:#7aa2f7; --bad:#ff7a85; --warn:#f0c060; --kill:#7ee0a0; --wipe:#ff9aa2; --tag:#2a2c35;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#15161b; --panel:#1c1d24; --text:#e6e6ea; --muted:#8a8a96; --line:#2a2c35; --head:#22232b;
+  --accent:#7aa2f7; --bad:#ff7a85; --warn:#f0c060; --kill:#7ee0a0; --wipe:#ff9aa2; --tag:#2a2c35;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);line-height:1.55;
+  font-family:'Segoe UI','Hiragino Sans','Yu Gothic UI','Noto Sans JP',sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:22px;margin:0 0 4px} h2.title{font-size:18px;margin:28px 0 4px}
+h3{font-size:16px;margin:28px 0 8px;border-left:4px solid var(--accent);padding-left:8px}
+a{color:var(--accent)}
+.sub{color:var(--muted);font-size:13px;margin:4px 0}
+form{display:flex;gap:8px;margin:16px 0 8px;flex-wrap:wrap}
+input[type=url]{flex:1 1 320px;min-width:0;padding:10px 12px;font-size:15px;border:1px solid var(--line);
+  border-radius:8px;background:var(--panel);color:var(--text)}
+button{padding:10px 18px;font-size:15px;border:0;border-radius:8px;background:var(--accent);color:#fff;cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
+button.link{background:none;color:var(--accent);padding:0;font-size:13px;text-decoration:underline}
+.status{min-height:1.5em;font-size:14px;margin:6px 0} .status.err{color:var(--bad)}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:6px 0;background:var(--panel)}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:nowrap}
+td:last-child{white-space:normal}
+th{color:var(--muted);font-weight:600;background:var(--head)}
+td.n{text-align:right;font-variant-numeric:tabular-nums}
+.bad{color:var(--bad);font-weight:700} .warn{color:var(--warn)} .muted{color:var(--muted)}
+.kill{color:var(--kill);font-weight:700} .wipe{color:var(--wipe)}
+details{background:var(--panel);border:1px solid var(--line);border-radius:8px;margin:8px 0;padding:6px 12px}
+summary{cursor:pointer;padding:4px 0}
+.tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:4px;background:var(--tag);margin-left:4px}
+.snap{margin:10px 0} .map{display:block;width:100%;max-width:460px;height:auto;border-radius:8px;margin:6px 0}
+</style>
+</head>
+<body>
+<main>
+  <h1>FF Logs ミス解析</h1>
+  <p class="sub">FF Logs のレポートURLを貼ると、死亡・被ダメージ上昇・ダメージ低下を人別・ギミック別・プル別にまとめます。
+    URLに <code>fight=13</code> などが付いていればそのプルだけ、無ければ全プルを解析します。</p>
+  <form id="form">
+    <input type="url" id="url" required placeholder="https://ja.fflogs.com/reports/xxxxxxxxxxxxxxxx?fight=13" aria-label="FF LogsのレポートURL">
+    <button id="go" type="submit">解析</button>
+  </form>
+  <div class="sub" id="auth"></div>
+  <div class="status" id="status" role="status" aria-live="polite"></div>
+  <div id="result"></div>
+</main>
+<script src="config.js"></script>
+<script src="miss.js"></script>
+</body>
+</html>
