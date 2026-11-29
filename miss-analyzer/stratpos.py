@@ -395,7 +395,7 @@ def _rot_baits(cp, run, t, pts, pids):
 
 
 def expected_at(templates, run, t):
-    """時刻 t の立ち位置図に重ねる「野良主流の担当位置（クリアログの平均）」。
+    """時刻 t の立ち位置図に重ねる「野良主流の担当位置（クリアログの中央値）」。
     t の近くで当たった学習済みのギミックがあれば {pid: (x, y, 範囲の半径)} を返す（最初の死亡より後でもよい）。"""
     occ = {(o["a"], o["k"]): o["t"] for o in run.occ}
     near = [(abs(occ[(cp["ability"], cp["occurrence"])] - t), cp) for cp in templates["checkpoints"]
@@ -492,7 +492,8 @@ def _build_template(members, D, samples):
             kinds[k] = list(v)
 
     def avg(a, old):
-        return (statistics.mean(p[0] for p in a), statistics.mean(p[1] for p in a)) if a else old
+        # 担当位置・基準点はクリアの座標の中央値（外れた人に引っ張られないように）
+        return (statistics.median(p[0] for p in a), statistics.median(p[1] for p in a)) if a else old
 
     for _ in range(3):
         acc = [[] for _ in tmpl]
@@ -571,7 +572,7 @@ def _learn_rot_bait(hits, runs):
             offs[kind].append((d[0] * u[0] + d[1] * u[1], d[0] * v[0] + d[1] * v[1]))
     out, log = {}, ""
     for kind, v in offs.items():
-        m = (statistics.mean(x for x, _ in v), statistics.mean(y for _, y in v))
+        m = (statistics.median(x for x, _ in v), statistics.median(y for _, y in v))  # 誘導位置も中央値
         dev = sorted(math.dist(x, m) for x in v)
         p90 = dev[int(0.9 * (len(dev) - 1))]
         ok = len(v) >= ROT_BAIT_MIN_N and p90 <= ROT_BAIT_TIGHT

@@ -577,7 +577,7 @@ def render_snapshot(snap, players):
     if not shown:
         return "<div class='sub'>座標データがありません</div>"
     cx, cy = 100.0, 100.0  # 絶・零式のフィールド中心
-    exp = snap.get("expected") or {}   # 野良主流の担当位置（クリアログの平均）
+    exp = snap.get("expected") or {}   # 野良主流の担当位置（クリアログの中央値）
     half = max([20.0] + [max(abs(last[a][1] - cx), abs(last[a][2] - cy)) + 3 for a in shown]
                + [max(abs(x - cx), abs(y - cy)) + r + 1 for x, y, r in exp.values()])
     W = 460

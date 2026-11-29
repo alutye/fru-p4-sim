@@ -482,7 +482,7 @@ function renderSnapshot(snap, players) {
   const shown = [...snap.players, ...snap.enemies.map((e) => e.key)];
   if (!shown.length) return "<p class='sub'>座標データがありません</p>";
   const cx = 100, cy = 100;  // 絶・零式のフィールド中心
-  const exp = snap.expected || new Map();  // 野良主流の担当位置（クリアログの平均）
+  const exp = snap.expected || new Map();  // 野良主流の担当位置（クリアログの中央値）
   const half = Math.max(20, ...shown.map((k) => Math.max(Math.abs(last(k)[1] - cx), Math.abs(last(k)[2] - cy)) + 3),
     ...[...exp.values()].map(([x, y, r]) => Math.max(Math.abs(x - cx), Math.abs(y - cy)) + r + 1));
   const W = 460, k = W / (2 * half);
