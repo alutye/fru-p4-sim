@@ -612,10 +612,15 @@ FOF_MARK_ID = 1001051              # マーキング（線がついた人のデ�
 FOF_FIRE_IDS = {40156}             # シンブレイズ（火の線の解決）
 FOF_BOLT_IDS = {40142}             # シンボルト（雷の線の解決）
 FOF_AUTO_IDS = {40116}             # P1 ボスのオートアタック（MT の判定に使う）
-FOF_PRIORITY = ["H1", "H2", "MT", "ST", "近接", "物理遠隔", "キャスター"]
-# ログからは区別しきれないロール（タンクスイッチで MT/ST が入れ替わる、近接2人のどちらが D1 か分からない）。
+FOF_PRIORITY = ["H1", "H2", "MT", "ST", "D1", "D2", "D3", "D4"]
+# 開幕の散開からロールを決められなかったとき（推定）は、MT/ST と近接2人（D1/D2）を区別しきれないので、
 # 同じ組の2人が西と東の境目になったときは、どちらが西でもよいことにする
-FOF_SAME_RANK = {"MT": "T", "ST": "T"}
+FOF_SAME_RANK = {"MT": "T", "ST": "T", "D1": "D12", "D2": "D12"}
+
+# 担当ロール（MT/ST/H1/H2/D1〜D4）は、P1 開幕のサイクロニックブレイク1回目の散開の方角で決める。
+# クリアログ40件で、全員がこの方角に立っていた（MT 北・D4 北東・H2 東・D2 南東・ST 南・D1 南西・H1 西・D3 北西）
+OPENING_KEY = (40145, 1)   # サイクロニックブレイク#1
+OPENING_SLOTS = {"MT": 0, "D4": 45, "H2": 90, "D2": 135, "ST": 180, "D1": 225, "H1": 270, "D3": 315}
 FOF_FIRE_R = 5.0                   # 火：線の人からこれより離れていたら「頭割りから離れていた」（ヤルム）
 FOF_BOLT_DY = 2.1                  # 雷：無色が立つ南北の距離（ヤルム）
 FOF_BOLT_TOL = 2.5                 # 雷：その位置からこれより離れていたら「ずれ」（ヤルム）
@@ -629,12 +634,28 @@ PHYS_RANGED = {"Bard", "Machinist", "Dancer"}
 
 
 def role8(sub, pid, mt):
-    """ログから推定するロール：MT はボスのオートアタックを一番受けた人、H1 はピュアヒーラー"""
+    """開幕の散開が使えないときの推定ロール：MT はボスのオートアタックを一番受けた人、H1 はピュアヒーラー、
+    近接は D1（D1/D2 は区別しない）、物理遠隔は D3、キャスターは D4"""
     if sub in TANKS:
         return "MT" if pid == mt else "ST"
     if sub in HEALERS:
         return "H1" if sub in PURE_HEALERS else "H2"
-    return "近接" if sub in MELEE else "物理遠隔" if sub in PHYS_RANGED else "キャスター"
+    return "D1" if sub in MELEE else "D3" if sub in PHYS_RANGED else "D4"
+
+
+def opening_roles(run, players):
+    """P1 開幕の散開の方角から担当ロールを決める。決められなければ None"""
+    t = next((o["t"] for o in run.occ if (o["a"], o["k"]) == OPENING_KEY), None)
+    if t is None:
+        return None
+    pts, pids = run.snapshot(t - 300)
+    pts_pids = [(pt, p) for pt, p in zip(pts, pids) if p in players]
+    if len(pts_pids) != len(OPENING_SLOTS):
+        return None
+    names = list(OPENING_SLOTS)
+    ang = lambda x, y: math.degrees(math.atan2(x - CENTER[0], -(y - CENTER[1]))) % 360
+    cost = [[abs((ang(*pt) - OPENING_SLOTS[n] + 180) % 360 - 180) for n in names] for pt, _ in pts_pids]
+    return {p: names[j] for (_, p), j in zip(pts_pids, hungarian(cost))}
 
 
 def fof_check(events, run):
@@ -663,10 +684,14 @@ def fof_check(events, run):
                         "t": hit["timestamp"] - 300, "west": i % 2 == 0})
     if not tethers:
         return []
-    autos = Counter(e["targetID"] for e in events if e.get("type") == "damage" and e.get("abilityGameID") in FOF_AUTO_IDS
-                    and e.get("targetID") in P and e["timestamp"] < st)
-    mt = autos.most_common(1)[0][0] if autos else None
-    roles = {p: role8(P[p]["subType"], p, mt) for p in P}
+    roles = opening_roles(run, P)
+    same_rank = {}
+    if roles is None:   # 開幕の散開が使えないときは推定（MT/ST と D1/D2 は区別しない）
+        autos = Counter(e["targetID"] for e in events if e.get("type") == "damage" and e.get("abilityGameID") in FOF_AUTO_IDS
+                        and e.get("targetID") in P and e["timestamp"] < st)
+        mt = autos.most_common(1)[0][0] if autos else None
+        roles = {p: role8(P[p]["subType"], p, mt) for p in P}
+        same_rank = FOF_SAME_RANK
     tpids = {m["targetID"] for m in marks}
     # 線の人の西東は線の順番、無色の西東は優先順位（上位2人が西）。境目が同じ組なら、その人たちはどちらでもよい
     side_of = {m["targetID"]: i % 2 == 0 for i, m in enumerate(marks)}
@@ -675,7 +700,7 @@ def fof_check(events, run):
         unt = sorted((p for p in P if p not in tpids), key=lambda p: FOF_PRIORITY.index(roles[p]))
         for k, p in enumerate(unt):
             side_of[p] = k < 2
-        rank = lambda p: FOF_SAME_RANK.get(roles[p], roles[p])
+        rank = lambda p: same_rank.get(roles[p], roles[p])
         if len(unt) == 4 and rank(unt[1]) == rank(unt[2]):
             either = [p for p in unt if rank(p) == rank(unt[1])]
     fd = run.first_death()
@@ -692,6 +717,7 @@ def fof_check(events, run):
         side = lambda w: "西" if w else "東"
         expected = {p: (x, y, RANGE_MIN) for p, (x, y) in pos.items()}
         flags = []
+        wrong_side = set()   # 東西を間違えた人（組の中の立ち方は判定しない。二重に数えないため）
 
         def flag(p, key, msg, exp):
             expected[p] = (exp[0], exp[1], RANGE_MIN)
@@ -705,6 +731,7 @@ def fof_check(events, run):
             here = pos[ei[0]][0] < 100
             names = "・".join(roles[p] for p in ei)
             for p in ei:
+                wrong_side.add(p)
                 flag(p, "side", f"無色の{names}のどちらか一方は{side(not here)}で処理するはずが、2人とも{side(here)}にいた",
                      (200 - pos[p][0], pos[p][1]))
         # 東西（線の人・無色）
@@ -712,11 +739,12 @@ def fof_check(events, run):
             if p not in side_of or p in either or abs(x - 100) <= FOF_SIDE_MARGIN:
                 continue
             if (x < 100) != side_of[p]:
+                wrong_side.add(p)
                 who = f"線{[i + 1 for i, m in enumerate(marks) if m['targetID'] == p][0]}の人" if p in tpids else \
                     f"無色（優先 {roles[p]}）"
                 flag(p, "side", f"{who}は{side(side_of[p])}で処理するはずが{side(not side_of[p])}にいた", (200 - x, y))
         # 組の中の立ち方（線の人と同じ側にいるはずの人。どちらでもよい人は実際にいた側で数える）
-        group = [p for p in pos if p != t["pid"]
+        group = [p for p in pos if p != t["pid"] and p not in wrong_side
                  and (((pos[p][0] < 100) == t["west"]) if p in either else side_of.get(p) == t["west"])]
         if t["fire"]:
             for p in group:
