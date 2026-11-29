@@ -17,10 +17,17 @@ const WIPE_TAIL_MS = 5000;     // 全滅プルの終了5秒以内の死亡は「
 const MASS_DEATH_MS = 2000;    // 同じ攻撃でこの時間内に
 const MASS_DEATH_MIN = 2;      // この人数以上死んだら「巻き込み死」
 const POS_TRAIL_MS = 3000;     // 立ち位置図の軌跡の長さ
-const MAP_NPC_NAMES = new Set(["氷面鏡", "Frozen Mirror"]);
+const MAP_NPC_NAMES = new Set(["氷面鏡", "Frozen Mirror", "楽しみの砂時計", "Sorrow's Hourglass"]);
 const HELPER_GAME_ID = 2000000;  // これ以上の gameID は見えない補助オブジェクト
 const BAIT_ANGLE_TOL = 15;     // 度
 const BAIT_MAX_DIST = 8;       // ヤルム
+// 誘導ビーム：発生源から「一番近い人」に向けて直線のビームが出て、延長線上の人にも当たる。
+// 死者が発生源→（一番近い生存者）の延長線上（中心線からこの距離以内）にいれば、その一番近い人を
+// 「誘導者の可能性」とし、死者は巻き込み扱いにする。技は言語に依存しないよう gameID で指定する。
+const BEAM_ABILITY_IDS = new Set([
+  40235, 40292,  // 絶エデン P3 時間圧縮・絶「シンメルトン」（発生源：楽しみの砂時計）
+]);
+const BEAM_HALF_WIDTH = 3;     // ヤルム
 
 const JOBS = {
   Paladin: "ナイト", Warrior: "戦士", DarkKnight: "暗黒", Gunbreaker: "ガンブレ",
@@ -150,6 +157,52 @@ query($code:String!,$f:[Int]!,$s:Float!,$e:Float!){
   events(fightIDs:$f,hostilityType:Friendlies,startTime:$s,endTime:$e,limit:10000,includeResources:true){
     data }}}}`;
 
+// 立ち位置チェック用：プル全体のイベントを座標つきで取得
+const ALL_EVENTS_Q = `
+query($code:String!,$f:[Int]!,$s:Float!,$e:Float!){ reportData{ report(code:$code){
+  events(fightIDs:$f,startTime:$s,endTime:$e,limit:10000,includeResources:true){ data nextPageTimestamp }}}}`;
+async function fetchAllEvents(code, fight) {
+  const out = [];
+  let start = fight.startTime;
+  while (start != null) {
+    const ev = (await gql(ALL_EVENTS_Q, { code, f: [fight.id], s: start, e: fight.endTime })).reportData.report.events;
+    out.push(...ev.data);
+    start = ev.nextPageTimestamp;
+  }
+  return out;
+}
+
+// 野良主流の立ち位置テンプレート（strat_learn.py で作る）。無ければ立ち位置チェックはしない
+const STRAT_MAP_MAX = 6;
+let stratTemplates;
+async function loadStrat() {
+  if (stratTemplates === undefined) {
+    try {
+      const r = await fetch("strat_templates.json", { cache: "no-cache" });
+      stratTemplates = r.ok ? await r.json() : null;
+    } catch { stratTemplates = null; }
+  }
+  return stratTemplates;
+}
+
+async function checkStrat(code, f, tm, players, npcs, abil, phaseAt) {
+  const real = new Map([...players].filter(([, a]) => a.subType !== "LimitBreak" && a.subType !== "Unknown"));
+  const run = StratPos.makeRun(await fetchAllEvents(code, f), real, npcs, f.startTime);
+  const checks = StratPos.checkRun(tm, run);
+  const rows = [];
+  for (const r of checks) {
+    r.mech = `${abil.get(r.cp.ability) || r.cp.name}#${r.cp.occurrence}`;
+    r.time = mmss(r.t - f.startTime);
+    for (const fl of r.flags) {
+      rows.push({ pid: fl.pid, name: players.get(fl.pid).name, time: r.time, phase: phaseAt(f, r.t), mech: r.mech,
+        kind: fl.kind, dev: fl.dev, lim: fl.lim, slotRole: fl.slotRole, type: r.type });
+    }
+  }
+  const groups = checks.filter((r) => r.groupFlags.length).map((r) => ({ time: r.time, phase: phaseAt(f, r.t), mech: r.mech,
+    n: r.groupFlags.length, role: r.groupFlags.filter((x) => x.kind === "role").length }));
+  return { checked: checks.length, rows, groups, snaps: checks.filter((r) => r.flags.length).slice(0, STRAT_MAP_MAX) };
+}
+
 async function fetchEvents(code, fight, dataType) {
   const out = [];
   let start = fight.startTime;
@@ -240,11 +293,13 @@ async function analyze(code, fightSel) {
       if (!kid && lastHits.length) kid = lastHits[lastHits.length - 1].abilityGameID;
       const killer = kid ? (abil.get(kid) || "不明") : "不明（デバフ/即死など）";
       const kh = prior.filter((h) => h.abilityGameID === kid);
+      const k0 = kh[kh.length - 1];
       return {
         n: n + 1, pid: d.targetID, name: pname(d.targetID), ts,
-        killTs: kh.length ? kh[kh.length - 1].timestamp : ts, killId: kid,
+        killTs: k0 ? k0.timestamp : ts, killId: kid,
+        killSrc: k0 && k0.sourceID != null ? `${k0.sourceID}:${k0.sourceInstance || 1}` : null,
         time: mmss(ts - f.startTime), phase: phaseAt(f, ts), ability: killer,
-        wipeTail: !f.kill && f.endTime - ts <= WIPE_TAIL_MS, mass: 0,
+        wipeTail: !f.kill && f.endTime - ts <= WIPE_TAIL_MS, mass: 0, baitedBy: null,
         hits: lastHits.map((h) => ({
           ability: abil.get(h.abilityGameID) || "?", amount: (h.amount || 0) + (h.absorbed || 0),
           overkill: h.overkill || 0, time: mmss(h.timestamp - f.startTime),
@@ -266,10 +321,16 @@ async function analyze(code, fightSel) {
     }
 
     const snaps = await buildSnapshots(code, f, deathRows, players, npcs);
+    const tm = await loadStrat();
+    let strat = null;
+    if (tm && tm.encounterID === f.encounterID) {
+      status(`プル #${f.id} の立ち位置を野良主流と比較中…（${i + 1}/${fights.length}）`);
+      strat = await checkStrat(code, f, tm, players, npcs, abil, phaseAt);
+    }
     pulls.push({
       id: f.id, kill: f.kill, percent: f.fightPercentage, duration: mmss(f.endTime - f.startTime),
       lastPhase: (phaseNames[f.encounterID] || {})[f.lastPhase] || "",
-      deaths: deathRows, debuffs: debuffRows, snaps,
+      deaths: deathRows, debuffs: debuffRows, snaps, strat,
       link: `${SITE}/reports/${code}?fight=${f.id}&type=deaths`,
     });
   }
@@ -285,17 +346,19 @@ function markMassDeaths(rows) {
   }
 }
 
+// 立ち位置図を作る場面：巻き込み死（同時多数死）、誘導ビームでの死亡、巻き込みでない最初の死亡。
+// 誘導ビームの誘導者が見つかった死亡には baitedBy（誘導者の pid）を付ける。
 async function buildSnapshots(code, fight, rows, players, npcs) {
   const real = rows.filter((d) => !d.wipeTail);
   const moments = [];
   for (const d of real) {
     if (moments.some((m) => m.kid === d.killId && Math.abs(d.killTs - m.t) <= MASS_DEATH_MS)) continue;
-    if (d.mass) {
-      const g = real.filter((x) => x.killId === d.killId && Math.abs(x.killTs - d.killTs) <= MASS_DEATH_MS);
-      moments.push({ t: Math.max(...g.map((x) => x.killTs)), kid: d.killId, name: d.ability, dead: new Set(g.map((x) => String(x.pid))) });
-    } else if (!moments.length) {
-      moments.push({ t: d.killTs, kid: d.killId, name: d.ability, dead: new Set([String(d.pid)]) });
-    }
+    let g;
+    if (d.mass) g = real.filter((x) => x.killId === d.killId && Math.abs(x.killTs - d.killTs) <= MASS_DEATH_MS);
+    else if (!moments.length || BEAM_ABILITY_IDS.has(d.killId)) g = [d];
+    else continue;
+    moments.push({ t: Math.max(...g.map((x) => x.killTs)), kid: d.killId, name: d.ability, rows: g,
+      dead: new Set(g.map((x) => String(x.pid))) });
   }
   const snaps = [];
   for (const m of moments) {
@@ -310,12 +373,19 @@ async function buildSnapshots(code, fight, rows, players, npcs) {
     const enemies = [...pos.keys()].filter((k) => visibleNpc(k) &&
       (k === boss || MAP_NPC_NAMES.has(npcs.get(Number(k.split(":")[0])).name)))
       .map((k) => ({ key: k, name: k === boss ? "ボス" : npcs.get(Number(k.split(":")[0])).name, boss: k === boss }));
-    const mirrors = enemies.filter((e) => !e.boss).map((e) => e.key);
+    let baiter = null;
+    if (BEAM_ABILITY_IDS.has(m.kid)) {
+      const gone = new Set(rows.filter((x) => x.ts < m.t).map((x) => String(x.pid)));  // この時点で既に死んでいた人
+      baiter = findBeamBaiter(pos, new Map(m.rows.map((x) => [String(x.pid), x.killSrc])),
+        [...players.keys()].map(String).filter((k) => !gone.has(k)));
+      if (baiter) for (const x of m.rows) x.baitedBy = Number(baiter.pid);
+    } else if (m.dead.size >= MASS_DEATH_MIN) {
+      baiter = findBaiter(pos, enemies.filter((e) => !e.boss).map((e) => e.key), m.dead, players);
+    }
     snaps.push({
       time: mmss(m.t - fight.startTime), ability: m.name, dead: m.dead, pos,
       players: [...players.keys()].map(String).filter((k) => pos.has(k)),
-      enemies,
-      baiter: m.dead.size >= MASS_DEATH_MIN ? findBaiter(pos, mirrors, m.dead, players) : null,
+      enemies, baiter,
     });
   }
   return snaps;
@@ -341,8 +411,38 @@ function findBaiter(pos, mirrors, dead, players) {
       if (dd > BAIT_MAX_DIST || victims.some((v) => dist(mp, v) < dd)) continue;
       const b = bearing(mp, pp);
       const dev = Math.max(...victims.map((v) => angleDiff(b, bearing(mp, v))));
-      if (dev <= BAIT_ANGLE_TOL && (!best || dev < best.dev)) best = { pid: k, mirror: m, dev };
+      if (dev <= BAIT_ANGLE_TOL && (!best || dev < best.dev)) best = { pid: k, src: m, dev, kind: "fan" };
     }
+  }
+  return best;
+}
+
+// 誘導ビーム：発生源に一番近い生存者に向けてビームが出る。死者がその延長線上にいれば一番近い人を誘導者とみなす。
+// 一番近い人も死んでいる場合（本来の誘導者が不在など）は null。
+// victims: Map(死者pid → 致命打の発生源キー)、alive: 致命打の時点で生きていた pid
+function findBeamBaiter(pos, victims, alive) {
+  const last = (k) => pos.get(k)[pos.get(k).length - 1].slice(1);
+  const bySrc = new Map();
+  for (const [pid, src] of victims) {
+    if (!src || !pos.has(src) || !pos.has(pid)) continue;
+    if (!bySrc.has(src)) bySrc.set(src, []);
+    bySrc.get(src).push(last(pid));
+  }
+  let best = null;
+  for (const [src, vs] of bySrc) {
+    const sp = last(src);
+    const cands = alive.filter((k) => pos.has(k));
+    if (!cands.length) continue;
+    const near = cands.reduce((a, b) => (dist(sp, last(b)) < dist(sp, last(a)) ? b : a));
+    if (victims.has(near)) continue;
+    const bp = last(near), n = dist(sp, bp);
+    if (n < 0.1) continue;
+    const ux = (bp[0] - sp[0]) / n, uy = (bp[1] - sp[1]) / n;
+    const off = Math.max(...vs.map(([vx, vy]) => {
+      const along = (vx - sp[0]) * ux + (vy - sp[1]) * uy;
+      return along >= n ? Math.abs((vx - sp[0]) * uy - (vy - sp[1]) * ux) : Infinity;
+    }));
+    if (off <= BEAM_HALF_WIDTH && (!best || off < best.off)) best = { pid: near, src, off, kind: "beam" };
   }
   return best;
 }
@@ -354,13 +454,15 @@ function summarize(players, pulls) {
   const mech = (k, name) => { if (!byMech.has(k)) byMech.set(k, new Map()); const c = byMech.get(k); c.set(name, (c.get(name) || 0) + 1); };
   for (const p of pulls) {
     const real = p.deaths.filter((d) => !d.wipeTail);
-    if (real.length && !real[0].mass) inc(real[0].pid, "first");
+    if (real.length && !real[0].mass && !real[0].baitedBy) inc(real[0].pid, "first");
     for (const d of p.deaths) {
       if (d.wipeTail) inc(d.pid, "tail");
       else if (d.mass) { inc(d.pid, "mass"); mech(`${d.phase}｜${d.ability}（同時死・巻き込み）`, d.name); }
+      else if (d.baitedBy) { inc(d.pid, "mass"); mech(`${d.phase}｜${d.ability}（誘導ビームの巻き込み）`, d.name); }
       else { inc(d.pid, "death"); mech(`${d.phase}｜${d.ability}`, d.name); }
     }
     for (const s of p.snaps) if (s.baiter) inc(s.baiter.pid, "bait");
+    for (const r of (p.strat || {}).rows || []) { inc(r.pid, "strat"); mech(`${r.phase}｜${r.mech}（立ち位置ずれ）`, r.name); }
     for (const b of p.debuffs) { inc(b.pid, b.kind); mech(`${b.phase}｜${b.cause}（${b.kind}）`, b.name); }
   }
   return { stat, byMech };
@@ -392,7 +494,7 @@ function renderSnapshot(snap, players) {
   }
   const bt = snap.baiter;
   if (bt) {
-    const [mx, my] = last(bt.mirror).slice(1), [bx, by] = last(bt.pid).slice(1);
+    const [mx, my] = last(bt.src).slice(1), [bx, by] = last(bt.pid).slice(1);
     const far = Math.max(...[...snap.dead].filter((d) => pos.has(d)).map((d) => dist([mx, my], last(d).slice(1))));
     const n = dist([mx, my], [bx, by]) || 1;
     g.push(`<line x1="${X(mx)}" y1="${Y(my)}" x2="${X(mx + (bx - mx) / n * far)}" y2="${Y(my + (by - my) / n * far)}" ` +
@@ -414,14 +516,76 @@ function renderSnapshot(snap, players) {
   let btTxt = "";
   if (bt) {
     const a = players.get(Number(bt.pid));
+    const why = bt.kind === "fan" ? `鏡→本人の延長線から死者が最大${Math.round(bt.dev)}°以内`
+      : `ビームの発生源に一番近く、その延長線上（最大${bt.off.toFixed(1)}ヤルムのずれ）に死者`;
     btTxt = ` ／ 誘導者の可能性：<b class="bad">${esc(a.name)}（${esc(job(a.subType))}）</b>` +
-      `<span class="muted">（鏡→本人の延長線から死者が最大${Math.round(bt.dev)}°以内）</span>`;
+      `<span class="muted">（${why}）</span>`;
   }
   return `<div class="snap"><div><b>${esc(snap.time)} ${esc(snap.ability)}</b> の瞬間の立ち位置${btTxt}</div>${g.join("")}` +
     `<p class="sub">● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ ` +
-    `細線=直前${POS_TRAIL_MS / 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡 ／ ` +
-    (bt ? "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ " : "") +
+    `細線=直前${POS_TRAIL_MS / 1000}秒の移動 ／ ◆紫=ボス ◆水色=鏡・砂時計 ／ ` +
+    (bt ? (bt.kind === "fan" ? "黄線=鏡→誘導者の可能性がある人の方向（扇が出る向き）／ "
+      : "黄線=発生源→誘導者の可能性がある人の方向（ビームが出る向き）／ ") : "") +
     "上が北。点に触れると名前と座標</p></div>";
+}
+
+function renderStrat(st, players) {
+  const h = [`<h4>野良主流との比較</h4><p class="sub">最初の死亡までの ${st.checked} か所のギミックで、クリアログの担当位置と比べました。</p>`];
+  for (const g of st.groups) {
+    const why = g.role >= g.n / 2 ? "担当（タンク・ヒーラー／DPS）の配置が逆" : "全体の位置が大きく違う";
+    h.push(`<p class="sub"><span class="tag">全体</span> ${g.time} ${esc(g.mech)}：${g.n}人がクリアログと違う位置` +
+      `（${why}。方式の違いか全体の崩れの可能性があるため、個人のずれには数えていません）</p>`);
+  }
+  if (!st.rows.length) { h.push(`<p class="sub">個人の大きな立ち位置のずれはありませんでした。</p>`); return h.join(""); }
+  h.push(`<div class="scroll"><table><thead><tr><th>時間</th><th>フェーズ</th><th>ギミック</th><th>プレイヤー</th><th>内容</th></tr></thead><tbody>`);
+  for (const r of st.rows) {
+    const a = players.get(r.pid);
+    const what = r.kind === "pos" ? `担当位置から ${r.dev.toFixed(1)} ヤルム（クリアでは ${r.lim.toFixed(1)} 以内）`
+      : `普段は${StratPos.ROLE_NAMES[r.slotRole]}が立つ位置にいた（担当違いの可能性）`;
+    h.push(`<tr><td>${r.time}</td><td>${esc(r.phase)}</td><td>${esc(r.mech)}</td><td>${esc(a.name)}（${esc(job(a.subType))}）</td><td>${what}</td></tr>`);
+  }
+  h.push("</tbody></table></div>");
+  for (const r of st.snaps) h.push(renderStratMap(r, players));
+  return h.join("");
+}
+
+// 立ち位置ずれの図：点=実際の位置、白い輪=クリアログでの担当位置（ずれた人だけ）
+function renderStratMap(r, players) {
+  const flagged = new Set(r.flags.map((f) => f.pid));
+  const pts = new Map(r.pids.map((p, i) => [p, r.pts[i]]));
+  const exp = new Map(r.pids.map((p, i) => [p, r.expected[i]]));
+  const anc = Object.values(r.anchors).flat();
+  const allp = [...pts.values(), ...[...flagged].map((p) => exp.get(p)), ...anc];
+  const cx = 100, cy = 100;
+  const half = Math.max(20, ...allp.map(([x, y]) => Math.max(Math.abs(x - cx), Math.abs(y - cy)) + 3));
+  const W = 360, k = W / (2 * half);
+  const X = (x) => ((x - cx + half) * k).toFixed(1), Y = (y) => ((y - cy + half) * k).toFixed(1);
+  const g = [`<svg viewBox="0 0 ${W} ${W}" class="map" role="img" aria-label="${esc(r.time)} ${esc(r.mech)} の立ち位置">`,
+    `<rect width="${W}" height="${W}" fill="var(--map-bg)"/>`,
+    `<circle cx="${X(cx)}" cy="${Y(cy)}" r="${(20 * k).toFixed(1)}" fill="none" stroke="var(--map-line)"/>`,
+    `<line x1="${X(cx)}" y1="0" x2="${X(cx)}" y2="${W}" stroke="var(--map-grid)"/>`,
+    `<line x1="0" y1="${Y(cy)}" x2="${W}" y2="${Y(cy)}" stroke="var(--map-grid)"/>`,
+    `<text x="${(+X(cx) + 4).toFixed(1)}" y="14" fill="var(--muted)" font-size="12">N</text>`];
+  for (const [x, y] of anc) {
+    g.push(`<rect x="${(+X(x) - 5).toFixed(1)}" y="${(+Y(y) - 5).toFixed(1)}" width="10" height="10" ` +
+      `transform="rotate(45 ${X(x)} ${Y(y)})" fill="var(--mirror)" opacity=".8"/>`);
+  }
+  for (const pid of flagged) {
+    const [x, y] = pts.get(pid), [ex, ey] = exp.get(pid);
+    g.push(`<line x1="${X(x)}" y1="${Y(y)}" x2="${X(ex)}" y2="${Y(ey)}" stroke="var(--bait)" stroke-width="1.5"/>` +
+      `<circle cx="${X(ex)}" cy="${Y(ey)}" r="10" fill="none" stroke="#fff" stroke-width="2"><title>${esc(players.get(pid).name)} の担当位置（クリアログ）</title></circle>`);
+  }
+  for (const [pid, [x, y]] of pts) {
+    const a = players.get(pid), j = job(a.subType);
+    g.push(`<g><title>${esc(a.name)}（${esc(j)}） x=${x.toFixed(1)} y=${y.toFixed(1)}</title>` +
+      (flagged.has(pid) ? `<circle cx="${X(x)}" cy="${Y(y)}" r="13.5" fill="none" stroke="var(--bait)" stroke-width="2.5"/>` : "") +
+      `<circle cx="${X(x)}" cy="${Y(y)}" r="10" fill="${roleColor(a.subType)}" stroke="var(--map-bg)" stroke-width="1.5"/>` +
+      `<text x="${X(x)}" y="${(+Y(y) + 4.5).toFixed(1)}" text-anchor="middle" fill="#fff" font-size="12" font-weight="700">${esc(j.slice(0, 1))}</text></g>`);
+  }
+  g.push("</svg>");
+  const names = [...flagged].map((p) => esc(players.get(p).name)).join("、");
+  return `<div class="snap"><div><b>${esc(r.time)} ${esc(r.mech)}</b>（型${r.type}） ずれ：${names}</div>${g.join("")}` +
+    `<p class="sub">● 実際の位置（黄色の輪=ずれた人）／ 白い輪=クリアログでの担当位置 ／ ◆ ギミックのオブジェクト ／ 上が北</p></div>`;
 }
 
 function render({ rep, players, pulls }, code) {
@@ -431,23 +595,25 @@ function render({ rep, players, pulls }, code) {
     const ra = ROLE_ORDER.indexOf(players.get(a).subType), rb = ROLE_ORDER.indexOf(players.get(b).subType);
     return (ra < 0 ? 99 : ra) - (rb < 0 ? 99 : rb) || players.get(a).name.localeCompare(players.get(b).name);
   });
-  const active = new Set([...pulls.flatMap((p) => p.deaths.map((d) => d.pid)), ...pulls.flatMap((p) => p.debuffs.map((b) => b.pid))]);
+  const active = new Set([...pulls.flatMap((p) => p.deaths.map((d) => d.pid)), ...pulls.flatMap((p) => p.debuffs.map((b) => b.pid)),
+    ...pulls.flatMap((p) => ((p.strat || {}).rows || []).map((r) => r.pid))]);
   order = order.filter((pid) => active.has(pid) || players.size <= 8);
-  order.sort((a, b) => (S(b, "first") + S(b, "bait")) - (S(a, "first") + S(a, "bait")) || S(b, "death") - S(a, "death") ||
+  order.sort((a, b) => (S(b, "first") + S(b, "bait")) - (S(a, "first") + S(a, "bait")) || S(b, "death") - S(a, "death") || S(b, "strat") - S(a, "strat") ||
     (S(b, "被ダメ上昇") + S(b, "与ダメ低下")) - (S(a, "被ダメ上昇") + S(a, "与ダメ低下")));
   const kills = pulls.filter((p) => p.kill).length;
   const cell = (v, cls) => `<td class="n ${v ? cls : "muted"}">${v}</td>`;
 
   const h = [`<h2 class="title">${esc(rep.title)}</h2>`,
     `<p class="sub">${pulls.length} プル（クリア ${kills}）・<a href="${SITE}/reports/${code}" target="_blank" rel="noopener">FF Logsで開く</a>・` +
-    `全滅確定後${WIPE_TAIL_MS / 1000}秒以内の死亡は「全滅時」、同じ攻撃で${MASS_DEATH_MS / 1000}秒以内に${MASS_DEATH_MIN}人以上死んだものは「巻き込み死」として別集計</p>`];
+    `全滅確定後${WIPE_TAIL_MS / 1000}秒以内の死亡は「全滅時」、同じ攻撃で${MASS_DEATH_MS / 1000}秒以内に${MASS_DEATH_MIN}人以上死んだものは「巻き込み死」として別集計。` +
+    `誘導ビームの延長線上で死んだ人も巻き込み死に数え、ビームを誘導した人を「誘導者の可能性」に出す</p>`];
 
   h.push(`<h3>人別まとめ</h3><div class="scroll"><table><thead><tr><th>プレイヤー</th><th>ジョブ</th><th>最初に死んだ回数</th><th>死亡</th>` +
-    `<th>被ダメ上昇</th><th>与ダメ低下</th><th>誘導者の可能性</th><th class="muted">巻き込み死</th><th class="muted">全滅時の死亡</th></tr></thead><tbody>`);
+    `<th>被ダメ上昇</th><th>与ダメ低下</th><th>誘導者の可能性</th><th>立ち位置ずれ</th><th class="muted">巻き込み死</th><th class="muted">全滅時の死亡</th></tr></thead><tbody>`);
   for (const pid of order) {
     const a = players.get(pid);
     h.push(`<tr><td>${esc(a.name)}</td><td>${esc(job(a.subType))}</td>${cell(S(pid, "first"), "bad")}${cell(S(pid, "death"), "warn")}` +
-      `${cell(S(pid, "被ダメ上昇"), "warn")}${cell(S(pid, "与ダメ低下"), "warn")}${cell(S(pid, "bait"), "bad")}` +
+      `${cell(S(pid, "被ダメ上昇"), "warn")}${cell(S(pid, "与ダメ低下"), "warn")}${cell(S(pid, "bait"), "bad")}${cell(S(pid, "strat"), "warn")}` +
       `<td class="n muted">${S(pid, "mass")}</td><td class="n muted">${S(pid, "tail")}</td></tr>`);
   }
   h.push("</tbody></table></div>");
@@ -472,8 +638,17 @@ function render({ rep, players, pulls }, code) {
       first = ` ／ 最初の死亡：<b>${real[0].mass}人同時</b>（${esc(real[0].phase)} ${esc(real[0].ability)}）` +
         (bt ? ` ／ 誘導者の可能性：<b class="bad">${esc(players.get(Number(bt.pid)).name)}</b>（${esc(job(players.get(Number(bt.pid)).subType))}）`
           : `<span class="tag">巻き込み：誘導・立ち位置ミスの可能性</span>`);
+    } else if (real.length && real[0].baitedBy) {
+      const b = players.get(real[0].baitedBy);
+      first = ` ／ 最初の死亡：<b>${esc(real[0].name)}</b>（${esc(real[0].phase)} ${esc(real[0].ability)}）` +
+        `<span class="tag">誘導ビームの巻き込み</span> ／ 誘導者の可能性：<b class="bad">${esc(b.name)}</b>（${esc(job(b.subType))}）`;
     } else if (real.length) {
       first = ` ／ 最初の死亡：<b>${esc(real[0].name)}</b>（${esc(real[0].phase)} ${esc(real[0].ability)}）`;
+    }
+    if (p.strat && p.strat.rows.length) {
+      const c = new Map();
+      for (const r of p.strat.rows) c.set(r.name, (c.get(r.name) || 0) + 1);
+      first += " ／ 立ち位置ずれ：" + [...c].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([n, k]) => `${esc(n)}×${k}`).join("、");
     }
     h.push(`<details${pulls.length === 1 ? " open" : ""}><summary>#${p.id} ${res}（${p.duration}）${first}</summary>`);
     h.push(`<p class="sub"><a href="${p.link}" target="_blank" rel="noopener">このプルをFF Logsで見る</a></p>`);
@@ -483,7 +658,8 @@ function render({ rep, players, pulls }, code) {
       for (const d of p.deaths) {
         const hits = d.hits.map((x) => `${esc(x.time)} ${esc(x.ability)} ${fmt(x.amount)}` +
           (x.overkill ? ` <span class="bad">(超過${fmt(x.overkill)})</span>` : "")).join("<br>") || `<span class="muted">なし</span>`;
-        const tag = d.wipeTail ? `<span class="tag">全滅時</span>` : d.mass ? `<span class="tag">巻き込み（${d.mass}人同時）</span>` : "";
+        const tag = d.wipeTail ? `<span class="tag">全滅時</span>` : d.mass ? `<span class="tag">巻き込み（${d.mass}人同時）</span>`
+          : d.baitedBy ? `<span class="tag">誘導ビームの巻き込み（誘導：${esc(players.get(d.baitedBy).name)}）</span>` : "";
         h.push(`<tr class="${d.wipeTail ? "muted" : ""}"><td class="n">${d.n}</td><td>${d.time}</td><td>${esc(d.phase)}</td>` +
           `<td>${esc(d.name)}${tag}</td><td>${esc(d.ability)}</td><td>${hits}</td></tr>`);
       }
@@ -495,6 +671,7 @@ function render({ rep, players, pulls }, code) {
       h.push("</tbody></table></div>");
     }
     if (!p.deaths.length && !p.debuffs.length) h.push(`<p class="sub">死亡・ミスデバフなし</p>`);
+    if (p.strat) h.push(renderStrat(p.strat, players));
     h.push("</details>");
   }
   h.push(`<p class="sub">※ 死亡と「被ダメージ上昇」「ダメージ低下」から機械的に判定しています。処理上わざと付くデバフや、` +
