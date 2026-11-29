@@ -237,6 +237,27 @@ def floor_url(fight, t):
     return FLOOR_BASE + FLOOR_BY_PHASE[ph] if ph in FLOOR_BY_PHASE else None
 
 
+# フィールドマーカー（FF Logs にはマーカーの記録が無いので、いつもの配置を描く）：
+# A 北・B 東・C 南・D 西、1 北東・2 南東・3 南西・4 北西。色はゲームと同じ（A/1 赤・B/2 黄・C/3 青・D/4 紫）
+WAYMARK_R = 12.0   # フィールド中心からの距離（ヤルム）
+WAYMARKS = [("A", 0, "#e04848"), ("B", 90, "#e0c040"), ("C", 180, "#4890e0"), ("D", 270, "#a060e0"),
+            ("1", 45, "#e04848"), ("2", 135, "#e0c040"), ("3", 225, "#4890e0"), ("4", 315, "#a060e0")]
+
+
+def waymark_svg(X, Y, k):
+    h = []
+    for name, deg, col in WAYMARKS:
+        x = 100 + WAYMARK_R * math.sin(math.radians(deg))
+        y = 100 - WAYMARK_R * math.cos(math.radians(deg))
+        r = 1.1 * k
+        shape = (f"<circle cx='{X(x):.1f}' cy='{Y(y):.1f}' r='{r:.1f}'" if name.isalpha() else
+                 f"<rect x='{X(x) - r:.1f}' y='{Y(y) - r:.1f}' width='{2 * r:.1f}' height='{2 * r:.1f}'")
+        h.append(f"{shape} fill='{col}' fill-opacity='.25' stroke='{col}' stroke-width='1.5'/>"
+                 f"<text x='{X(x):.1f}' y='{Y(y) + 4.5:.1f}' text-anchor='middle' font-size='13' font-weight='700' "
+                 f"fill='#fff'>{name}</text>")
+    return "".join(h)
+
+
 def floor_svg(url, X, Y, k):
     """立ち位置図の背景の床（フィールド中心 x=100, y=100 に合わせて敷く）"""
     if not url:
@@ -251,8 +272,11 @@ def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
     real_players = {k: v for k, v in players.items() if v["subType"] not in ("LimitBreak", "Unknown")}
     events = fetch_all_events(api, code, fight)
     run = stratpos.Run(events, real_players, npcs, fight["startTime"])
-    # テンプレートとの比較に、ギミック別の判定（シンソイルセヴァー）を加えて時刻順に並べる
-    checks = sorted(stratpos.check_run(tm, run) + stratpos.fof_check(events, run), key=lambda r: r["t"])
+    # テンプレートとの比較に、ギミック別の判定（シンソイルセヴァー）を加えて時刻順に並べる。
+    # 立ち位置ずれは、死亡が発生したギミックだけを見る
+    checks = sorted(stratpos.check_run(tm, run, only_deaths=True)
+                    + [r for r in stratpos.fof_check(events, run) + stratpos.apoc_check(events, run)
+                       if run.death_near(r["t"])], key=lambda r: r["t"])
     for sn in snaps:
         sn["expected"] = stratpos.expected_at(tm, run, sn["t"])
     rows = []
@@ -619,7 +643,7 @@ def render_snapshot(snap, players):
     g = [f"<svg viewBox='0 0 {W} {W}' width='{W}' height='{W}' class='map' role='img' "
          f"aria-label='{esc(snap['time'])} {esc(snap['ability'])} 時点の立ち位置'>",
          f"<rect width='{W}' height='{W}' fill='#101116'/>",
-         floor_svg(snap.get("floor"), X, Y, k),
+         floor_svg(snap.get("floor"), X, Y, k), waymark_svg(X, Y, k),
          f"<circle cx='{X(cx):.1f}' cy='{Y(cy):.1f}' r='{20 * k:.1f}' fill='none' stroke='#2f3240'/>",
          f"<line x1='{X(cx):.1f}' y1='0' x2='{X(cx):.1f}' y2='{W}' stroke='#22242e'/>",
          f"<line x1='0' y1='{Y(cy):.1f}' x2='{W}' y2='{Y(cy):.1f}' stroke='#22242e'/>",
@@ -770,13 +794,16 @@ def render(rep, code, players, pulls):
 
 
 def render_strat(st, players):
-    h = [f"<h3 class='st'>野良主流との比較</h3><div class='sub'>最初の死亡までの {st['checked']} か所のギミックで、"
+    h = [f"<h3 class='st'>野良主流との比較</h3><div class='sub'>死亡が発生した {st['checked']} か所のギミックで、"
          "クリアログの担当位置と比べました。</div>"]
     for g in st.get("groups", []):
         why = ("担当（タンク・ヒーラー／DPS）の配置が逆" if g["role"] >= g["n"] / 2 else
                "デバフごとの担当の配置が違う" if g.get("debuff", 0) >= g["n"] / 2 else "全体の位置が大きく違う")
         h.append(f"<div class='sub'><span class='tag'>全体</span> {g['time']} {esc(g['mech'])}：{g['n']}人がクリアログと違う位置"
                  f"（{why}。方式の違いか全体の崩れの可能性があるため、個人のずれには数えていません）</div>")
+    if not st["checked"]:
+        h.append("<div class='sub'>死亡が発生したギミックに、比べられるもの（学習済みのギミック）はありませんでした。</div>")
+        return "".join(h)
     if not st["rows"]:
         h.append("<div class='sub'>個人の大きな立ち位置のずれはありませんでした。</div>")
         return "".join(h)
@@ -814,7 +841,7 @@ def render_strat_map(r, players):
     g = [f"<svg viewBox='0 0 {W} {W}' width='{W}' height='{W}' class='map' role='img' "
          f"aria-label='{esc(r['time'])} {esc(r['mech'])} の立ち位置'>",
          f"<rect width='{W}' height='{W}' fill='#101116'/>",
-         floor_svg(r.get("floor"), X, Y, k),
+         floor_svg(r.get("floor"), X, Y, k), waymark_svg(X, Y, k),
          f"<circle cx='{X(cx):.1f}' cy='{Y(cy):.1f}' r='{20 * k:.1f}' fill='none' stroke='#2f3240'/>",
          f"<line x1='{X(cx):.1f}' y1='0' x2='{X(cx):.1f}' y2='{W}' stroke='#22242e'/>",
          f"<line x1='0' y1='{Y(cy):.1f}' x2='{W}' y2='{Y(cy):.1f}' stroke='#22242e'/>",

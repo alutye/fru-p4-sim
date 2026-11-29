@@ -58,6 +58,9 @@ SIG_DEBUFFS = {
     1002253, 1002255, 1004160, 1004161,            # P4 光と闇の竜詩：光の鎖・光の呪縛・巫女の戒め【光】【闇】
     1003263, 1003264, 1004174, 1002463, 1004208,   # P4 時間結晶：聖竜の爪・聖竜の牙・クワイタス・ダークエアロガ・リターン
 }
+DEATH_PRE_MS = 500         # only_deaths：ギミックが当たったこの時間前から
+DEATH_POST_MS = 3000       #   この時間後までに死亡があれば「死亡が発生したギミック」
+HM_WINDOW_MS = 25000       # 頭上マーカーは、ついてからこの時間を「ついている」とみなす（ログに消えた記録が無い）
 SIG_LEAD_MS = 500          # この時間前についていたデバフで見る（解決と同時に消えるデバフのため）
 SIG_MAJ = 0.9              # 担当位置のクリアの人のこの割合以上が持っていた（持っていなかった）デバフを条件にする
 SIG_MIN_N = 5              # デバフの条件を作るのに必要なクリア数
@@ -111,6 +114,11 @@ class Run:
                     self.ntracks[key].append((e["timestamp"], r["x"] / 100, r["y"] / 100))
             if e.get("type") == "death" and e.get("targetID") in players:
                 self.deaths.setdefault(e["targetID"], e["timestamp"])
+            if e.get("type") == "headmarker":
+                # 頭上マーカー：ついた人は sourceID（targetID は -1）。種類は「hm番号」
+                pid = e.get("targetID") if e.get("targetID") in players else e.get("sourceID")
+                if pid in players:
+                    self.debuffs[pid].append([f"hm{e.get('markerID')}", e["timestamp"], e["timestamp"] + HM_WINDOW_MS, None])
             if e.get("type") in ("applydebuff", "removedebuff") and e.get("abilityGameID") in SIG_DEBUFFS \
                     and e.get("targetID") in players:
                 lst = self.debuffs[e["targetID"]]
@@ -158,6 +166,10 @@ class Run:
         """t の少し前（SIG_LEAD_MS）についていたギミックのデバフ（種類の文字列の集合）"""
         t -= SIG_LEAD_MS
         return {d for d, t0, t1, _ in self.debuffs.get(pid, ()) if t0 <= t < t1}
+
+    def death_near(self, t):
+        """t のギミックで倒れた人がいるか（当たった少し前から DEATH_POST_MS 後までに死亡）"""
+        return any(t - DEATH_PRE_MS <= d <= t + DEATH_POST_MS for d in self.deaths.values())
 
     def first_death(self):
         return min(self.deaths.values(), default=math.inf)
@@ -478,8 +490,10 @@ def expected_at(templates, run, t):
 TEMPLATE_SKIP_IDS = {40156, 40142, 40143}
 
 
-def check_run(templates, run):
+def check_run(templates, run, only_deaths=False):
     """プル1つをテンプレートと照合する。最初の死亡より後のチェックポイントは見ない。
+    only_deaths=True なら、死亡が発生したギミック（death_near）だけを見る（最初の死亡より後も。
+    倒れた人も含めるため、立ち位置は当たる直前の座標で見る）。
     戻り値: [{"cp", "t", "pids", "pts", "expected"(各人の担当位置 (x, y, 範囲の半径)), "flags": [...],
              "group_flags": [...]（GROUP_MIN 人以上ずれていたときはこちらに入れ、flags は空）}]"""
     out = []
@@ -490,18 +504,21 @@ def check_run(templates, run):
         if cp["ability"] in TEMPLATE_SKIP_IDS:   # 専用の判定があるギミック
             continue
         t = occ.get((cp["ability"], cp["occurrence"]))
-        if t is None or t > fd or any(abs(t - s) <= SAME_MOMENT_MS for s in seen):
+        if t is None or any(abs(t - s) <= SAME_MOMENT_MS for s in seen):
             continue
-        pts, pids = run.snapshot(t)
+        if (not run.death_near(t)) if only_deaths else t > fd:
+            continue
+        ts = t - 1 if only_deaths else t   # 当たった瞬間に倒れた人も含める
+        pts, pids = run.snapshot(ts)
         if len(pts) < 6:
             continue
         seen.append(t)
-        anc = run.anchors(t)
+        anc = run.anchors(ts)
         roles = [role_type(run.players[p]["subType"]) for p in pids]
-        best, res, expected = _match(cp, run, t, pts, pids)
+        best, res, expected = _match(cp, run, ts, pts, pids)
         tp, asg = best["tp"], best["asg"]
         flags = []
-        baits = {i: (spot, dev, lim) for i, spot, dev, lim in _rot_baits(cp, run, t, pts, pids)}
+        baits = {i: (spot, dev, lim) for i, spot, dev, lim in _rot_baits(cp, run, ts, pts, pids)}
         for i, j in enumerate(asg):
             if i in baits:
                 # 回転するオブジェクトの誘導役は、回転方向に合った誘導位置と比べる
@@ -642,8 +659,9 @@ def learn_checkpoint(key, hits, runs, names):
     ds = {d for tp in tight for c in tp.get("debuffs", []) for d in c}
     if ds:
         base = lambda d: int(d.split("@")[0])
-        multi = Counter(base(d) for d in ds)
-        cp["debuff_names"] = {d: names.get(base(d), d) + (f"（{d.split('@')[1]}秒）" if multi[base(d)] > 1 and "@" in d else "")
+        multi = Counter(base(d) for d in ds if not d.startswith("hm"))
+        cp["debuff_names"] = {d: f"頭上マーカー{d[2:]}" if d.startswith("hm") else
+                              names.get(base(d), d) + (f"（{d.split('@')[1]}秒）" if multi[base(d)] > 1 and "@" in d else "")
                               for d in sorted(ds)}
     if rot_bait:
         cp["rot_bait"] = rot_bait
@@ -854,4 +872,116 @@ def fof_check(events, run):
         out.append({"cp": {"name": FOF_NAME, "occurrence": t["n"], "ability": None}, "t": t["t"],
                     "pids": pids, "pts": pts, "expected": [expected[p] for p in pids], "type": color,
                     "flags": flags, "group_flags": [], "anchors": {}, "mech_label": f"{FOF_NAME}（{t['n']}本目・{color}）"})
+    return out
+
+
+# ---------------------------------------------------------------- ギミック別：アポカリプス（P3）
+# 6人にダークウォタガ（頭割り）がつく（同じ秒数の2人が3組）。8人は4人ずつ2つの組に分かれて頭割りを受ける。
+# クリアログで確かめた野良主流（りりド）の組分け：水の同じ秒数の2人、無職の2人は、それぞれ優先順位（FOF_PRIORITY）
+# が上の人が同じ組（優先側）に入る。ただし MT と ST、H1 と H2 が同じ秒数のときはどちらがどちらでもよい（29件すべて一致）
+APOC_WATER_ID = 1002461            # ディレイスペル：ダークウォタガ
+APOC_HIT_ID = 40271                # ダークウォタガ（頭割りの命中）
+APOC_NEAR_MS = 5000                # デバフの予定の時刻からこの時間以内の命中を、その頭割りとみなす
+APOC_EITHER = [{"MT", "ST"}, {"H1", "H2"}]
+APOC_BATCH_MS = 1000               # 6人に同時につく（この時間以内）
+APOC_NAME = "アポカリプス"
+
+
+def _two_groups(pts):
+    """座標を2つの組に分ける（一番離れた2人から始める 2-means）。戻り値: 各点の組（0/1）と組の中心"""
+    n = len(pts)
+    a, b, far = 0, 1, -1.0
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = math.dist(pts[i], pts[j])
+            if d > far:
+                a, b, far = i, j, d
+    cen = [pts[a], pts[b]]
+    lab = [0] * n
+    for _ in range(10):
+        lab = [0 if math.dist(p, cen[0]) <= math.dist(p, cen[1]) else 1 for p in pts]
+        for g in (0, 1):
+            m = [p for p, l in zip(pts, lab) if l == g]
+            if m:
+                cen[g] = (sum(x for x, _ in m) / len(m), sum(y for _, y in m) / len(m))
+    return lab, cen
+
+
+def apoc_check(events, run):
+    """アポカリプスの頭割りの組分けを判定する。戻り値は check_run と同じ形のリスト（頭割りごと）"""
+    P = {p: a for p, a in run.players.items() if run.tracks.get(p)}
+    apps = [e for e in events if e.get("type") == "applydebuff" and e.get("abilityGameID") == APOC_WATER_ID
+            and e.get("targetID") in P and e.get("duration")]
+    batch = None
+    for i, e in enumerate(apps):
+        b = [x for x in apps[i:] if x["timestamp"] - e["timestamp"] <= APOC_BATCH_MS]
+        durs = Counter(x["duration"] for x in b)
+        if len(b) == 6 and len(durs) == 3 and all(v == 2 for v in durs.values()):
+            batch = b
+            break
+    if batch is None:
+        return []
+    roles = opening_roles(run, P)
+    if roles is None:
+        return []
+    t0 = batch[0]["timestamp"]
+    waters = sorted({x["duration"] for x in batch})
+    units = [(f"水（{round(d / 1000)}秒）", [x["targetID"] for x in batch if x["duration"] == d]) for d in waters]
+    wset = {x["targetID"] for x in batch}
+    non = [p for p in P if p not in wset and p in roles]
+    if len(non) == 2:
+        units.append(("無職", non))
+    out = []
+    hits = [o["t"] for o in run.occ if o["a"] == APOC_HIT_ID and o["t"] > t0]
+    for k, d in enumerate(waters):
+        # 立ち位置は、実際の命中の0.3秒前で見る（デバフの予定の時刻とは少しずれる）
+        near = [h for h in hits if abs(h - (t0 + d)) <= APOC_NEAR_MS]
+        if not near:
+            continue
+        t = min(near, key=lambda h: abs(h - (t0 + d))) - 300
+        pts, pids = run.snapshot(t)
+        if len(pts) < 6:
+            continue
+        lab, cen = _two_groups(pts)
+        cl = dict(zip(pids, lab))
+        # 優先側の組＝優先が上の人が多くいる組
+        votes = [0, 0]
+        for _, u in units:
+            rs = {roles.get(p) for p in u}
+            if len(u) != 2 or rs in APOC_EITHER or None in rs:
+                continue
+            hi, lo = sorted(u, key=lambda p: FOF_PRIORITY.index(roles[p]))
+            if hi in cl:
+                votes[cl[hi]] += 1
+            if lo in cl:
+                votes[1 - cl[lo]] += 1
+        if votes[0] == votes[1]:
+            continue
+        hc = 0 if votes[0] > votes[1] else 1
+        flags, exp = [], {p: cl[p] for p in pids}
+        for label, u in units:
+            if len(u) != 2:
+                continue
+            ra, rb = (roles.get(p) for p in u)
+            if {ra, rb} in APOC_EITHER:
+                if all(p in cl for p in u) and cl[u[0]] == cl[u[1]]:
+                    for p in u:
+                        flags.append({"pid": p, "kind": "apoc", "dev": 0.0,
+                                      "msg": f"{label}の{ra}・{rb}が同じ組にいた（どちらか一方は反対の組のはず）"})
+                continue
+            hi, lo = sorted(u, key=lambda p: FOF_PRIORITY.index(roles[p]))
+            for p, want in ((hi, hc), (lo, 1 - hc)):
+                if p not in cl:
+                    continue
+                exp[p] = want
+                if cl[p] != want:
+                    partner = lo if p == hi else hi
+                    side = "優先側" if want == hc else "非優先側"
+                    msg = (f"{label}（優先 {roles[p]}）は{roles[partner]}と別の{side}の組のはずが、同じ組にいた"
+                           if cl.get(partner) == cl[p] else f"{label}（優先 {roles[p]}）は{side}の組のはずが反対の組にいた")
+                    flags.append({"pid": p, "kind": "apoc", "dev": math.dist(dict(zip(pids, pts))[p], cen[want]), "msg": msg})
+        out.append({"cp": {"name": APOC_NAME, "occurrence": k + 1, "ability": None}, "t": t,
+                    "pids": pids, "pts": pts, "expected": [(cen[exp[p]][0], cen[exp[p]][1], 2.0) for p in pids],
+                    "type": "頭割り", "flags": flags, "group_flags": [], "anchors": {},
+                    "mech_label": f"{APOC_NAME}（{k + 1}回目の頭割り）"})
     return out
