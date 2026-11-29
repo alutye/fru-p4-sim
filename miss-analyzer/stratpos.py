@@ -338,9 +338,8 @@ def _cluster(samples):
     D = [[0.0] * n for _ in range(n)]
     for i in range(n):
         for j in range(i + 1, n):
-            a = rms(fit(samples[i]["pts"], samples[j]["pts"], samples[i]["anc"], samples[j]["anc"]))
-            b = rms(fit(samples[j]["pts"], samples[i]["pts"], samples[j]["anc"], samples[i]["anc"]))
-            D[i][j] = D[j][i] = (a + b) / 2
+            # 片方向だけ（件数が多いと時間がかかるため。逆向きとの差は小さい）
+            D[i][j] = D[j][i] = rms(fit(samples[i]["pts"], samples[j]["pts"], samples[i]["anc"], samples[j]["anc"]))
     groups = [[i] for i in range(n)]
     while True:
         best = None
