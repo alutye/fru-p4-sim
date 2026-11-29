@@ -118,15 +118,31 @@ def learn(run_ids, pool, verbose=False):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("urls", nargs="+")
+    ap.add_argument("urls", nargs="*")
+    ap.add_argument("--sources", help="前回のテンプレート JSON の sources（クリアの一覧）をそのまま使う（cache/ にあれば API を使わない）")
     ap.add_argument("--out", default=str(HERE / "strat_templates.json"))
     ap.add_argument("--label", default="", help="テンプレートの説明（例: ぬけまる式・野良クリアから）")
     a = ap.parse_args()
 
-    cfg = F.load_config()
-    api = F.Api(F.get_token(cfg["client_id"], cfg["client_secret"]))
-    print("クリアを探しています…")
+    class LazyApi:   # キャッシュだけで足りるときはトークンを取らない
+        _api = None
+
+        def gql(self, *args):
+            if not self._api:
+                cfg = F.load_config()
+                self._api = F.Api(F.get_token(cfg["client_id"], cfg["client_secret"]))
+            return self._api.gql(*args)
+
+    api = LazyApi()
     targets = []
+    if a.sources:
+        prev = json.loads(Path(a.sources).read_text(encoding="utf-8"))
+        targets = [(c, int(f)) for c, f in (x.split("#") for x in prev["sources"])]
+        a.label = a.label or prev.get("label", "")
+    if not a.urls and not targets:
+        ap.error("URL か --sources を指定してください")
+    if a.urls:
+        print("クリアを探しています…")
     for u in a.urls:
         for t in resolve(api, u):
             if t not in targets:
@@ -168,7 +184,8 @@ def main():
     for cp in full["checkpoints"]:
         key = (cp["ability"], cp["occurrence"])
         cp["cv"] = [fl[key], ev[key]]
-        ok = ev[key] >= CV_MIN_EVAL and fl[key] / ev[key] <= CV_MAX_RATE
+        # 専用の判定があるギミック（照合では外す）は、立ち位置図の担当位置のために残す
+        ok = cp["ability"] in S.TEMPLATE_SKIP_IDS or (ev[key] >= CV_MIN_EVAL and fl[key] / ev[key] <= CV_MAX_RATE)
         print(f"    {'採用' if ok else '除外'} {cp['time']:7.1f}s {cp['name']}#{cp['occurrence']}"
               f"  交差検証でずれが出たクリア {fl[key]}/{ev[key]}")
         if ok:
