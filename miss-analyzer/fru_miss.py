@@ -391,7 +391,8 @@ def mech_table(events, run, abil, fight):
     for m in stratpos.mech_debuffs(events, run):
         alive = [p for p in run.players if run.tracks.get(p) and run.deaths.get(p, math.inf) > m["t"]]
         rows = [{"pid": p, "role": roles.get(p, ""),
-                 "items": list(dict.fromkeys(mech_label(abil, k, s) for _, k, s in m["rows"].get(p, []))) or ["なし"]}
+                 "items": list(dict.fromkeys(mech_label(abil, k, s) for _, k, s in m["rows"].get(p, []))) or ["なし"],
+                 "sign": stratpos.SIGN_NAMES.get(m["signs"].get(p), str(m["signs"].get(p))) if m["signs"].get(p) else ""}
                 for p in dict.fromkeys(list(m["rows"]) + alive)]
         rows.sort(key=lambda r: (ROLE8_ORDER.index(r["role"]) if r["role"] in ROLE8_ORDER else 99, r["pid"]))
         out.append({"name": m["name"], "time": mmss(m["t"] - fight["startTime"]), "rows": rows})
@@ -399,13 +400,14 @@ def mech_table(events, run, abil, fight):
 
 
 def render_mechs(mechs, players):
-    h = ["<h3 class='st'>デバフ</h3><div class='sub'>各ギミックの開始時に付いたデバフ（秒数）。"
+    h = ["<h3 class='st'>デバフ・目印</h3><div class='sub'>各ギミックの開始時に付いたデバフ（秒数）と、開始から15秒以内に付いた目印（攻撃1 など）。"
          "ロールは P1 開幕の散開から決めたもの。</div>"]
     for m in mechs:
-        h.append(f"<h4>{esc(m['name'])}（{m['time']}）</h4><table><tr><th>ロール</th><th>プレイヤー</th><th>デバフ</th></tr>")
+        h.append(f"<h4>{esc(m['name'])}（{m['time']}）</h4><table><tr><th>ロール</th><th>プレイヤー</th><th>目印</th><th>デバフ</th></tr>")
         for r in m["rows"]:
             a = players[r["pid"]]
             h.append(f"<tr><td>{esc(r['role'])}</td><td>{esc(a['name'])}（{esc(JOBS.get(a['subType'], a['subType']))}）</td>"
+                     f"<td>{esc(r['sign'])}</td>"
                      f"<td>{esc('、'.join(r['items']))}</td></tr>")
         h.append("</table>")
     return "".join(h)

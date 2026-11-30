@@ -809,6 +809,9 @@ const StratPos = (() => {
   const MECH_LIST = [["時間圧縮", new Set([40266]), 1000, 3000], ["アポカリプス", "apoc", 1000, 3000],
     ["光と闇の竜詩", new Set([40239, 40301]), 1000, 15000], ["時間結晶", new Set([40240, 40298]), 1000, 3000]];
   const MECH_HIDE = new Set([1002458, 1002459]);
+  const SIGN_WINDOW_MS = 15000, SIGN_BEFORE_MS = 5000;  // 開始から15秒以内に付いた目印。開始の前5秒に同じ目印があれば前のギミックの残り
+  const SIGN_NAMES = { 1: "攻撃1", 2: "攻撃2", 3: "攻撃3", 4: "攻撃4", 5: "攻撃5", 6: "拘束1", 7: "拘束2", 8: "拘束3",
+    9: "禁止1", 10: "禁止2", 11: "四角", 12: "丸", 13: "バツ", 14: "三角", 15: "攻撃6", 16: "攻撃7", 17: "攻撃8" };
   function mechDebuffs(events, run) {
     const out = [];
     for (const [name, start, pre, post] of MECH_LIST) {
@@ -823,9 +826,18 @@ const StratPos = (() => {
         t0 = e ? e.timestamp : null;
       }
       if (t0 == null) continue;
-      const rows = new Map();
+      const rows = new Map(), signs = new Map(), before = new Map();
       const add = (p, v) => { if (!rows.has(p)) rows.set(p, []); rows.get(p).push(v); };
       for (const e of events) {
+        if (t0 - SIGN_BEFORE_MS <= e.timestamp && e.timestamp < t0) {
+          for (const side of ["source", "target"]) if (run.players.has(e[side + "ID"])) before.set(e[side + "ID"], e[side + "Marker"]);
+        }
+        if (t0 <= e.timestamp && e.timestamp <= t0 + SIGN_WINDOW_MS) {
+          for (const side of ["source", "target"]) {
+            const m = e[side + "Marker"], pid = e[side + "ID"];
+            if (m && run.players.has(pid) && !signs.has(pid)) signs.set(pid, m);
+          }
+        }
         if (!(t0 - pre <= e.timestamp && e.timestamp <= t0 + post)) continue;
         if (e.type === "applydebuff" && SIG_DEBUFFS.has(e.abilityGameID) && !MECH_HIDE.has(e.abilityGameID) && run.players.has(e.targetID)) {
           add(e.targetID, [e.timestamp, e.abilityGameID, e.duration ? pyRound(e.duration / 1000) : null]);
@@ -836,11 +848,12 @@ const StratPos = (() => {
         const cmp = (a, b) => Math.floor(a[0] / 1000) - Math.floor(b[0] / 1000) || (a[2] || 0) - (b[2] || 0) ||
           (String(a[1]) < String(b[1]) ? -1 : String(a[1]) > String(b[1]) ? 1 : 0);
         for (const v of rows.values()) v.sort(cmp);
-        out.push({ name, t: t0, rows });
+        for (const [p, m] of [...signs]) if (before.get(p) === m) signs.delete(p);
+        out.push({ name, t: t0, rows, signs });
       }
     }
     return out;
   }
 
-  return { makeRun, checkRun, expectedAt, fofCheck, apocCheck, towerCheck, stackCheck, dropOverlaps, mechDebuffs, openingRoles, deathNear, ROLE_NAMES };
+  return { makeRun, checkRun, expectedAt, fofCheck, apocCheck, towerCheck, stackCheck, dropOverlaps, mechDebuffs, openingRoles, deathNear, ROLE_NAMES, SIGN_NAMES };
 })();

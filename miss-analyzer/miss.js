@@ -425,17 +425,17 @@ function mechTable(events, run, abil, f) {
   return StratPos.mechDebuffs(events, run).map((m) => ({
     name: m.name, time: mmss(m.t - f.startTime),
     rows: [...new Set([...m.rows.keys(), ...[...P.keys()].filter((p) => !run.deaths.has(p) || run.deaths.get(p) > m.t)])]
-      .map((pid) => { const v = [...new Set((m.rows.get(pid) || []).map(([, k, s]) => mechLabel(abil, k, s)))]; return { pid, role: roles.get(pid) || "", items: v.length ? v : ["なし"] }; })
+      .map((pid) => { const v = [...new Set((m.rows.get(pid) || []).map(([, k, s]) => mechLabel(abil, k, s)))]; const sg = m.signs.get(pid); return { pid, role: roles.get(pid) || "", items: v.length ? v : ["なし"], sign: sg ? (StratPos.SIGN_NAMES[sg] || String(sg)) : "" }; })
       .sort((a, b) => ord(a.role) - ord(b.role) || a.pid - b.pid),
   }));
 }
 function renderMechs(mechs, players) {
-  const h = [`<h4>デバフ</h4><p class="sub">各ギミックの開始時に付いたデバフ（秒数）。ロールは P1 開幕の散開から決めたもの。</p>`];
+  const h = [`<h4>デバフ・目印</h4><p class="sub">各ギミックの開始時に付いたデバフ（秒数）と、開始から15秒以内に付いた目印（攻撃1 など）。ロールは P1 開幕の散開から決めたもの。</p>`];
   for (const m of mechs) {
-    h.push(`<p class="sub"><b>${esc(m.name)}（${m.time}）</b></p><div class="scroll"><table><thead><tr><th>ロール</th><th>プレイヤー</th><th>デバフ</th></tr></thead><tbody>`);
+    h.push(`<p class="sub"><b>${esc(m.name)}（${m.time}）</b></p><div class="scroll"><table><thead><tr><th>ロール</th><th>プレイヤー</th><th>目印</th><th>デバフ</th></tr></thead><tbody>`);
     for (const r of m.rows) {
       const a = players.get(r.pid);
-      h.push(`<tr><td>${esc(r.role)}</td><td>${esc(a.name)}（${esc(job(a.subType))}）</td><td>${esc(r.items.join("、"))}</td></tr>`);
+      h.push(`<tr><td>${esc(r.role)}</td><td>${esc(a.name)}（${esc(job(a.subType))}）</td><td>${esc(r.sign)}</td><td>${esc(r.items.join("、"))}</td></tr>`);
     }
     h.push("</tbody></table></div>");
   }

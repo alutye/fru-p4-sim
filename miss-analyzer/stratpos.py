@@ -1235,10 +1235,15 @@ def drop_overlaps(checks, special):
 MECH_LIST = [("時間圧縮", {40266}, 1000, 3000), ("アポカリプス", "apoc", 1000, 3000),
              ("光と闇の竜詩", {40239, 40301}, 1000, 15000), ("時間結晶", {40240, 40298}, 1000, 3000)]
 MECH_HIDE = {1002458, 1002459}     # 名前の無いデバフ（Unknown_99A・99B）は出さない
+SIGN_WINDOW_MS = 15000             # 開始からこの時間以内にプレイヤーに付いた目印（攻撃1 など）を出す
+SIGN_BEFORE_MS = 5000              # 開始の前のこの時間に同じ目印が付いていたら、前のギミックの残りとして出さない
+# 目印の番号（イベントの sourceMarker / targetMarker）。ゲームの目印の並び順と思われる
+SIGN_NAMES = {1: "攻撃1", 2: "攻撃2", 3: "攻撃3", 4: "攻撃4", 5: "攻撃5", 6: "拘束1", 7: "拘束2", 8: "拘束3",
+              9: "禁止1", 10: "禁止2", 11: "四角", 12: "丸", 13: "バツ", 14: "三角", 15: "攻撃6", 16: "攻撃7", 17: "攻撃8"}
 
 
 def mech_debuffs(events, run):
-    """[{"name", "t", "rows": {pid: [(時刻, デバフの gameID, 秒 or None)]}}]"""
+    """[{"name", "t", "rows": {pid: [(時刻, デバフの gameID, 秒 or None)]}, "signs": {pid: 目印の番号}}]"""
     out = []
     for name, start, pre, post in MECH_LIST:
         if start == "apoc":
@@ -1255,7 +1260,18 @@ def mech_debuffs(events, run):
         if t0 is None:
             continue
         rows = defaultdict(list)
+        signs, before = {}, {}
         for e in events:
+            if t0 - SIGN_BEFORE_MS <= e["timestamp"] < t0:   # 開始の前から付いていた目印（前のギミックの残り）
+                for side in ("source", "target"):
+                    m, pid = e.get(side + "Marker"), e.get(side + "ID")
+                    if pid in run.players:
+                        before[pid] = m
+            if t0 <= e["timestamp"] <= t0 + SIGN_WINDOW_MS:
+                for side in ("source", "target"):
+                    m, pid = e.get(side + "Marker"), e.get(side + "ID")
+                    if m and pid in run.players and pid not in signs:
+                        signs[pid] = m
             if not (t0 - pre <= e["timestamp"] <= t0 + post):
                 continue
             if e.get("type") == "applydebuff" and e.get("abilityGameID") in SIG_DEBUFFS - MECH_HIDE \
@@ -1265,5 +1281,6 @@ def mech_debuffs(events, run):
         if rows:
             # 付いた順（同じ秒に付いたものは、秒数の短い順）
             key = lambda x: (x[0] // 1000, x[2] or 0, str(x[1]))
-            out.append({"name": name, "t": t0, "rows": {p: sorted(v, key=key) for p, v in rows.items()}})
+            signs = {p: m for p, m in signs.items() if before.get(p) != m}
+            out.append({"name": name, "t": t0, "rows": {p: sorted(v, key=key) for p, v in rows.items()}, "signs": signs})
     return out
