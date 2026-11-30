@@ -240,9 +240,10 @@ def phase_windows(fight):
 
 
 def rdps_table(api, code, fid, s, e):
-    """その期間の rDPS [(名前, ジョブ, rDPS)]（リミットブレイクは除く）"""
+    """その期間の rDPS [(名前, ジョブ, rDPS)]（リミットブレイクは除く）。
+    FF Logs と同じく、ボスに攻撃できない時間（damageDowntime）を除いた時間で割る"""
     d = api.gql(DPS_TABLE_Q, {"code": code, "f": [fid], "s": s, "e": e})["reportData"]["report"]["table"]["data"]
-    sec = max(1e-3, (e - s) / 1000)
+    sec = max(1.0, ((d.get("totalTime") or (e - s)) - (d.get("damageDowntime") or 0)) / 1000)
     return [(x["name"], x["type"], x.get("totalRDPS", x.get("total", 0)) / sec)
             for x in d.get("entries", []) if x.get("type") not in ("LimitBreak", "Pet")]
 

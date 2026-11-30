@@ -7,7 +7,7 @@
 
 --sources のテンプレート JSON にあるクリア（"レポート#プル"）を使う。フェーズごとに FF Logs の
 ダメージ表（rDPS）を取り、そのフェーズの開始から次のフェーズの開始（最後のフェーズは討伐）までの
-rDPS を、ジョブ・フェーズごとに中央値にする。取得した表は cache/ に保存する。
+rDPS（FF Logs と同じく、ボスに攻撃できない時間を除いた時間で割る）を、ジョブ・フェーズごとに中央値にする。取得した表は cache/ に保存する。
 """
 import argparse
 import gzip
@@ -40,7 +40,7 @@ def main():
     curve = defaultdict(lambda: defaultdict(list))   # (フェーズid, ジョブ) -> {開始からの ms: [rDPS]}
     names, enc = {}, None
     for i, (code, fid) in enumerate(targets, 1):
-        path = CACHE / f"dps_{code}_{fid}.json.gz"
+        path = CACHE / f"dps2_{code}_{fid}.json.gz"   # dps2：ダウンタイムを除いた rDPS
         data = json.load(gzip.open(path, "rt", encoding="utf-8")) if path.exists() else None
         if data and "steps" not in data:
             print(f"  [{i}/{len(targets)}] {code} #{fid} の途中の rDPS を取得中…")

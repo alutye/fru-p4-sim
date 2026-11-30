@@ -47,7 +47,7 @@ https://alutye.github.io/fru-sim/miss-analyzer/ を開いてURLを貼り「解�
 ## 火力（野良クリアの rDPS の中央値との比較）
 `dps_medians.json` があると、ワイプしたプルで、フェーズごとの rDPS を野良クリアの同じジョブ・同じフェーズの中央値と比べた表を
 プル別の詳細に出します（Python版・Web版とも）。
-- 中央値は `strat_templates.json` と同じクリアから、FF Logs のダメージ表（rDPS）で作ります：`python dps_learn.py`
+- 中央値は `strat_templates.json` と同じクリアから、FF Logs のダメージ表（rDPS。FF Logs と同じく、ボスに攻撃できない時間を除いて割る）で作ります：`python dps_learn.py`
   （表は `cache/` に保存。クリア40件で API 約1,700ポイント）
 - 全滅したフェーズは、そのフェーズで最初に誰かが倒れた時点までの rDPS を、野良クリアの「フェーズの開始から同じ秒数まで」の
   中央値（30秒ごとの値を直線でつないだもの）と比べます。

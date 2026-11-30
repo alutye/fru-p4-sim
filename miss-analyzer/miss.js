@@ -317,7 +317,8 @@ function phaseWindows(f) {
 }
 async function rdpsTable(code, fid, s, e) {
   const d = (await gql(DPS_TABLE_Q, { code, f: [fid], s, e })).reportData.report.table.data;
-  const sec = Math.max(1e-3, (e - s) / 1000);
+  // FF Logs と同じく、ボスに攻撃できない時間（damageDowntime）を除いた時間で割る
+  const sec = Math.max(1, ((d.totalTime || (e - s)) - (d.damageDowntime || 0)) / 1000);
   return (d.entries || []).filter((x) => x.type !== "LimitBreak" && x.type !== "Pet")
     .map((x) => [x.name, x.type, (x.totalRDPS ?? x.total ?? 0) / sec]);
 }
