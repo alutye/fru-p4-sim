@@ -365,7 +365,9 @@ def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
         for fl in r["flags"]:
             rows.append({"pid": fl["pid"], "name": players[fl["pid"]]["name"], "time": r["time"],
                          "phase": phase_at(fight, r["t"]), "mech": mech, "kind": fl["kind"],
-                         "dev": fl["dev"], "lim": fl.get("lim"), "slot_role": fl.get("slot_role"), "msg": fl.get("msg"),
+                         "dev": fl["dev"], "lim": fl.get("lim"), "slot_role": fl.get("slot_role"),
+                         "msg": (fl.get("msg") or "") + (f"（{players[fl['swap']]['name']}と場所が入れ替わっていた）"
+                                                         if fl.get("swap") in players else "") or None,
                          "type": r["type"]})
     groups = [{"time": r["time"], "phase": phase_at(fight, r["t"]), "mech": r["mech"], "n": len(r["group_flags"]),
                "role": sum(f["kind"] == "role" for f in r["group_flags"]),

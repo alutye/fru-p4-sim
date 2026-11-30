@@ -586,7 +586,23 @@ def check_run(templates, run, only_deaths=False):
         tp, asg = best["tp"], best["asg"]
         flags = []
         baits = {i: (spot, dev, lim) for i, spot, dev, lim in _rot_baits(cp, run, ts, pts, pids)}
+        sigfix = _sig_reassign(best)
         for i, j in enumerate(asg):
+            if i in sigfix and i not in baits:
+                # デバフで担当位置が決まるのに、別のデバフの人の位置にいた：自分のデバフの担当位置と比べる
+                j2, d2, partner = sigfix[i]
+                expected[i] = (*untransform([best["slots"][j2]], *best["fr"]["params"])[0], max(RANGE_MIN, tp["p90"][j2]))
+                lim = max(MIN_DEV, tp["p90"][j2] + SPREAD_K)
+                if d2 > lim:
+                    names = cp.get("debuff_names", {})
+                    have_own, have_here = best["ss"][j2][0], best["ss"][j][0]
+                    nm = lambda ds: "・".join(f"「{names.get(d, d)}」" for d in sorted(ds)
+                                              if not str(names.get(d, "")).startswith("Unknown"))
+                    msg = (f"自分のデバフ（{nm(have_own)}）の担当位置から {d2:.1f} ヤルム離れていた"
+                           + (f"（普段は{nm(have_here)}の人が立つ位置にいた）" if have_here else ""))
+                    flags.append({"pid": pids[i], "kind": "debuff", "dev": d2, "lim": lim, "msg": msg,
+                                  "swap": pids[partner] if partner is not None else None})
+                continue
             if i in baits:
                 # 回転するオブジェクトの誘導役は、回転方向に合った誘導位置と比べる
                 spot, dev, lim = baits[i]
@@ -621,6 +637,30 @@ def check_run(templates, run, only_deaths=False):
         out.append({"cp": cp, "t": ts + 1 if only_deaths else t, "pids": pids, "pts": pts, "expected": expected,
                     "type": best["ti"] + 1, "flags": [] if group else flags,
                     "group_flags": flags if group else [], "anchors": anc})
+    return out
+
+
+def _sig_reassign(best):
+    """位置で割り当てた担当位置がデバフに合わない人について、デバフに合う担当位置に割り当て直す。
+    戻り値: {人の番号: (デバフに合う担当位置, そこからのずれ, 場所が入れ替わっていた相手の番号 or None)}"""
+    ss, own, asg = best["ss"], best["own"], best["asg"]
+    bad = [i for i, j in enumerate(asg) if not sig_ok(ss[j], own[i])]
+    if not bad:
+        return {}
+    al, slots = best["fr"]["aligned"], best["slots"]
+    # 割り当て直すのはデバフが合わない人だけ。使える担当位置は、その人たちの位置と空いている位置
+    avail = [asg[i] for i in bad] + [j for j in range(len(slots)) if j not in asg]
+    # デバフに合わない位置は使わない。自分のデバフが条件になっている位置（その人が立つと決まっている位置）を優先する
+    cost = [[math.dist(al[i], slots[j]) ** 2 + (0 if sig_ok(ss[j], own[i]) else 1e6) - 1e4 * len(ss[j][0] & own[i])
+             for j in avail] for i in bad]
+    sel = hungarian(cost)
+    new = {i: avail[c] for i, c in zip(bad, sel)}
+    out = {}
+    for i, j2 in new.items():
+        if not sig_ok(ss[j2], own[i]):
+            continue
+        partner = next((k for k in bad if k != i and asg[k] == j2 and new.get(k) == asg[i]), None)
+        out[i] = (j2, math.dist(al[i], slots[j2]), partner)
     return out
 
 

@@ -367,6 +367,25 @@ const StratPos = (() => {
     }
     return [have, lack];
   }
+  // 位置で割り当てた担当位置がデバフに合わない人を、デバフに合う担当位置に割り当て直す（stratpos.py の _sig_reassign）
+  function sigReassign(best) {
+    const { ss, own, asg } = best;
+    const bad = asg.map((j, i) => [i, j]).filter(([i, j]) => !sigOk(ss[j], own[i])).map(([i]) => i);
+    const out = new Map();
+    if (!bad.length) return out;
+    const al = best.fr.aligned, slots = best.slots;
+    const avail = [...bad.map((i) => asg[i]), ...slots.map((_, j) => j).filter((j) => !asg.includes(j))];
+    const cost = bad.map((i) => avail.map((j) => dist(al[i], slots[j]) ** 2 + (sigOk(ss[j], own[i]) ? 0 : 1e6)
+      - 1e4 * [...ss[j][0]].filter((d) => own[i].has(d)).length));
+    const sel = hungarian(cost);
+    const nw = new Map(bad.map((i, c) => [i, avail[sel[c]]]));
+    for (const [i, j2] of nw) {
+      if (!sigOk(ss[j2], own[i])) continue;
+      const partner = bad.find((k) => k !== i && asg[k] === j2 && nw.get(k) === asg[i]);
+      out.set(i, [j2, dist(al[i], slots[j2]), partner === undefined ? null : partner]);
+    }
+    return out;
+  }
   const sigOk = ([have, lack], own) => [...have].every((d) => own.has(d)) && ![...lack].some((d) => own.has(d));
   function sigMsg(cp, [have, lack], own, rules) {
     const names = cp.debuff_names || {};
@@ -409,7 +428,23 @@ const StratPos = (() => {
       const { tp, asg } = best;
       const flags = [];
       const baits = new Map(rotBaits(cp, run, ts, pts).map(([i, spot, dev, lim]) => [i, { spot, dev, lim }]));
+      const sigfix = sigReassign(best);
       asg.forEach((j, i) => {
+        if (sigfix.has(i) && !baits.has(i)) {
+          // デバフで担当位置が決まるのに、別のデバフの人の位置にいた：自分のデバフの担当位置と比べる
+          const [j2, d2, partner] = sigfix.get(i);
+          const [ex, ey] = untransform([best.slots[j2]], ...best.fr.params)[0];
+          expected[i] = [ex, ey, Math.max(RANGE_MIN, tp.p90[j2])];
+          const lim = Math.max(MIN_DEV, tp.p90[j2] + SPREAD_K);
+          if (d2 > lim) {
+            const names = cp.debuff_names || {};
+            const nm = (ds) => [...ds].sort().filter((d) => !String(names[d] || "").startsWith("Unknown")).map((d) => `「${names[d] ?? d}」`).join("・");
+            const haveOwn = best.ss[j2][0], haveHere = best.ss[j][0];
+            const msg = `自分のデバフ（${nm(haveOwn)}）の担当位置から ${d2.toFixed(1)} ヤルム離れていた` + (haveHere.size ? `（普段は${nm(haveHere)}の人が立つ位置にいた）` : "");
+            flags.push({ pid: pids[i], kind: "debuff", dev: d2, lim, msg, swap: partner != null ? pids[partner] : null });
+          }
+          return;
+        }
         if (baits.has(i)) {
           // 回転するオブジェクトの誘導役は、回転方向に合った誘導位置と比べる
           const b = baits.get(i);
