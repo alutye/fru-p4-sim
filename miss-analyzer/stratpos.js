@@ -805,9 +805,9 @@ const StratPos = (() => {
   // 専用の判定（頭割り）が出た瞬間の、テンプレートとの比較を除く
   const dropOverlaps = (checks, special) => checks.filter((r) => !special.some((s) => Math.abs(r.t - s.t) <= SAME_MOMENT_MS));
 
-  // ---------------------------------------------------------------- デバフ・頭上マーカーの一覧（stratpos.py の mech_debuffs）
-  const MECH_LIST = [["時間圧縮", new Set([40266]), 1000, 3000], ["アポカリプス", "apoc", 15000, 45000],
-    ["光と闇の竜詩", new Set([40239, 40301]), 6000, 15000], ["時間結晶", new Set([40240, 40298]), 1000, 3000]];
+  // ---------------------------------------------------------------- デバフの一覧（stratpos.py の mech_debuffs）
+  const MECH_LIST = [["時間圧縮", new Set([40266]), 1000, 3000], ["アポカリプス", "apoc", 1000, 3000],
+    ["光と闇の竜詩", new Set([40239, 40301]), 1000, 15000], ["時間結晶", new Set([40240, 40298]), 1000, 3000]];
   const MECH_HIDE = new Set([1002458, 1002459]);
   function mechDebuffs(events, run) {
     const out = [];
@@ -829,9 +829,6 @@ const StratPos = (() => {
         if (!(t0 - pre <= e.timestamp && e.timestamp <= t0 + post)) continue;
         if (e.type === "applydebuff" && SIG_DEBUFFS.has(e.abilityGameID) && !MECH_HIDE.has(e.abilityGameID) && run.players.has(e.targetID)) {
           add(e.targetID, [e.timestamp, e.abilityGameID, e.duration ? pyRound(e.duration / 1000) : null]);
-        } else if (e.type === "headmarker") {
-          const pid = run.players.has(e.targetID) ? e.targetID : e.sourceID;
-          if (run.players.has(pid)) add(pid, [e.timestamp, `hm${e.markerID}`, null]);
         }
       }
       if (rows.size) {

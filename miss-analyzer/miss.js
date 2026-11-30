@@ -412,10 +412,9 @@ async function checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps = [])
     mechs: mechTable(events, run, abil, f) };
 }
 
-// 時間圧縮・アポカリプス・竜詩・時間結晶で、誰にどのデバフ・頭上マーカーが付いたか（fru_miss.py の mech_table）
+// 時間圧縮・アポカリプス・竜詩・時間結晶で、誰にどのデバフが付いたか（fru_miss.py の mech_table）
 const ROLE8_ORDER = ["MT", "ST", "H1", "H2", "D1", "D2", "D3", "D4"];
 function mechLabel(abil, key, sec) {
-  if (typeof key === "string") return "頭上マーカー";  // ログの番号は意味が分からないので出さない
   const name = (abil.get(key) || String(key)).replace("ディレイスペル：", "");
   return sec ? `${name}（${sec}秒）` : name;
 }
@@ -431,9 +430,9 @@ function mechTable(events, run, abil, f) {
   }));
 }
 function renderMechs(mechs, players) {
-  const h = [`<h4>デバフ・頭上マーカー</h4><p class="sub">各ギミックの開始時に付いたデバフ（秒数）と、頭上マーカーが付いたかどうか。ロールは P1 開幕の散開から決めたもの。</p>`];
+  const h = [`<h4>デバフ</h4><p class="sub">各ギミックの開始時に付いたデバフ（秒数）。ロールは P1 開幕の散開から決めたもの。</p>`];
   for (const m of mechs) {
-    h.push(`<p class="sub"><b>${esc(m.name)}（${m.time}）</b></p><div class="scroll"><table><thead><tr><th>ロール</th><th>プレイヤー</th><th>デバフ・頭上マーカー</th></tr></thead><tbody>`);
+    h.push(`<p class="sub"><b>${esc(m.name)}（${m.time}）</b></p><div class="scroll"><table><thead><tr><th>ロール</th><th>プレイヤー</th><th>デバフ</th></tr></thead><tbody>`);
     for (const r of m.rows) {
       const a = players.get(r.pid);
       h.push(`<tr><td>${esc(r.role)}</td><td>${esc(a.name)}（${esc(job(a.subType))}）</td><td>${esc(r.items.join("、"))}</td></tr>`);

@@ -379,15 +379,13 @@ ROLE8_ORDER = ["MT", "ST", "H1", "H2", "D1", "D2", "D3", "D4"]
 
 
 def mech_label(abil, key, sec):
-    """デバフ・頭上マーカーの表示名（「ディレイスペル：」は省き、秒数を付ける）"""
-    if isinstance(key, str):
-        return "頭上マーカー"   # ログの番号は意味が分からないので出さない
+    """デバフの表示名（「ディレイスペル：」は省き、秒数を付ける）"""
     name = abil.get(key, str(key)).replace("ディレイスペル：", "")
     return f"{name}（{sec}秒）" if sec else name
 
 
 def mech_table(events, run, abil, fight):
-    """時間圧縮・アポカリプス・竜詩・時間結晶で、誰にどのデバフ・頭上マーカーが付いたか"""
+    """時間圧縮・アポカリプス・竜詩・時間結晶で、誰にどのデバフが付いたか"""
     roles = stratpos.opening_roles(run, {p: a for p, a in run.players.items() if run.tracks.get(p)}) or {}
     out = []
     for m in stratpos.mech_debuffs(events, run):
@@ -401,10 +399,10 @@ def mech_table(events, run, abil, fight):
 
 
 def render_mechs(mechs, players):
-    h = ["<h3 class='st'>デバフ・頭上マーカー</h3><div class='sub'>各ギミックの開始時に付いたデバフ（秒数）と、頭上マーカーが付いたかどうか。"
+    h = ["<h3 class='st'>デバフ</h3><div class='sub'>各ギミックの開始時に付いたデバフ（秒数）。"
          "ロールは P1 開幕の散開から決めたもの。</div>"]
     for m in mechs:
-        h.append(f"<h4>{esc(m['name'])}（{m['time']}）</h4><table><tr><th>ロール</th><th>プレイヤー</th><th>デバフ・頭上マーカー</th></tr>")
+        h.append(f"<h4>{esc(m['name'])}（{m['time']}）</h4><table><tr><th>ロール</th><th>プレイヤー</th><th>デバフ</th></tr>")
         for r in m["rows"]:
             a = players[r["pid"]]
             h.append(f"<tr><td>{esc(r['role'])}</td><td>{esc(a['name'])}（{esc(JOBS.get(a['subType'], a['subType']))}）</td>"

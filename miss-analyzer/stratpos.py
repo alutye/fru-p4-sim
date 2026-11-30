@@ -1229,17 +1229,16 @@ def drop_overlaps(checks, special):
     return [r for r in checks if not any(abs(r["t"] - s) <= SAME_MOMENT_MS for s in ts)]
 
 
-# ---------------------------------------------------------------- デバフ・頭上マーカーの一覧（P3・P4）
-# ギミックの開始から一定時間内に付いたギミックのデバフ（SIG_DEBUFFS）と頭上マーカーを、人ごとにまとめる
+# ---------------------------------------------------------------- デバフの一覧（P3・P4）
+# ギミックの開始から一定時間内に付いたギミックのデバフ（SIG_DEBUFFS）を、人ごとにまとめる
 # 開始：[名前, 開始の技（詠唱の完了）または "apoc"（水が6人に同時に付いた時刻）, 前の余裕, 後ろの長さ]
-# （頭上マーカーは詠唱の完了より前に付くので、アポカリプスと竜詩は前の余裕を広くとる）
-MECH_LIST = [("時間圧縮", {40266}, 1000, 3000), ("アポカリプス", "apoc", 15000, 45000),
-             ("光と闇の竜詩", {40239, 40301}, 6000, 15000), ("時間結晶", {40240, 40298}, 1000, 3000)]
+MECH_LIST = [("時間圧縮", {40266}, 1000, 3000), ("アポカリプス", "apoc", 1000, 3000),
+             ("光と闇の竜詩", {40239, 40301}, 1000, 15000), ("時間結晶", {40240, 40298}, 1000, 3000)]
 MECH_HIDE = {1002458, 1002459}     # 名前の無いデバフ（Unknown_99A・99B）は出さない
 
 
 def mech_debuffs(events, run):
-    """[{"name", "t", "rows": {pid: [(時刻, 種類, gameID or None, 秒 or None)]}}]（種類はデバフの gameID か "hm番号"）"""
+    """[{"name", "t", "rows": {pid: [(時刻, デバフの gameID, 秒 or None)]}}]"""
     out = []
     for name, start, pre, post in MECH_LIST:
         if start == "apoc":
@@ -1263,10 +1262,6 @@ def mech_debuffs(events, run):
                     and e.get("targetID") in run.players:
                 dur = e.get("duration")
                 rows[e["targetID"]].append((e["timestamp"], e["abilityGameID"], round(dur / 1000) if dur else None))
-            elif e.get("type") == "headmarker":
-                pid = e.get("targetID") if e.get("targetID") in run.players else e.get("sourceID")
-                if pid in run.players:
-                    rows[pid].append((e["timestamp"], f"hm{e.get('markerID')}", None))
         if rows:
             # 付いた順（同じ秒に付いたものは、秒数の短い順）
             key = lambda x: (x[0] // 1000, x[2] or 0, str(x[1]))
