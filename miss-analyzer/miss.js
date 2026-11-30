@@ -932,7 +932,8 @@ function render({ rep, players, pulls }, code) {
       first += " ／ 立ち位置ずれ：" + [...c].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([n, k]) => `${esc(n)}×${k}`).join("、");
     }
     h.push(`<details${pulls.length === 1 ? " open" : ""}><summary>#${p.id} ${res}（${p.duration}）${first}</summary>`);
-    h.push(`<p class="sub"><a href="${p.link}" target="_blank" rel="noopener">このプルをFF Logsで見る</a></p>`);
+    h.push(`<p class="sub"><a href="${p.link}" target="_blank" rel="noopener">このプルをFF Logsで見る</a> ／ ` +
+      `<button type="button" class="link" data-share-pull="${p.id}">ログイン不要の共有リンクをコピー</button><span></span></p>`);
     const { moments, rest } = buildMoments(p);
     for (const m of moments) h.push(renderMoment(m, players));
     if (rest.length) {
@@ -1007,6 +1008,164 @@ function addShareButton(data, url) {
   });
 }
 
+// ---------------------------------------------------------------- ログイン不要の共有リンク
+// プル1つ分の「瞬間ごとの図と表」を小さな形にして圧縮し、URL の # の後ろに入れる。開いた人はログインなしで見られる。
+// そのままだと長い（1,000〜2,000文字）ので、短縮URL（is.gd）で短くしてコピーする
+const SHARE_PREFIX = "#s=";
+const SHORTENER = "https://is.gd/create.php";
+const r1 = (v) => Math.round(v * 10) / 10;
+function shareModel({ rep, players, pulls }, code, pullId) {
+  const p = pulls.find((x) => x.id === pullId);
+  const { moments } = buildMoments(p);
+  const used = new Set();
+  const floorName = (u) => (u && u.startsWith(FLOOR_BASE) ? u.slice(FLOOR_BASE.length) : "");
+  const M = moments.map((m) => {
+    const flagged = new Set(m.checks.flatMap((c) => c.flags.map((f) => String(f.pid))));
+    const exp = new Map();
+    for (const c of [...m.checks].sort((a, b) => b.flags.length - a.flags.length)) {
+      c.pids.forEach((pid, i) => {
+        const k = String(pid);
+        if (!exp.has(k) || (flagged.has(k) && c.flags.some((f) => String(f.pid) === k))) exp.set(k, c.expected[i]);
+      });
+    }
+    const out = { R: [], E: [], P: [] };
+    if (m.snap) {
+      const sn = m.snap, last = (k) => sn.pos.get(k)[sn.pos.get(k).length - 1];
+      const mechs = m.checks.filter((c) => c.mech !== sn.ability).map((c) => ` ／ ${c.mech}`).join("");
+      out.h = `${sn.time} ${sn.ability}${mechs}`;
+      out.f = floorName(sn.floor);
+      out.P = sn.players.map((k) => { used.add(k); const [, x, y] = last(k); return [Number(k), r1(x), r1(y), sn.dead.has(k) ? 1 : 0, flagged.has(k) ? 1 : 0]; });
+      out.E = sn.enemies.map((e) => { const [, x, y] = last(e.key); return [r1(x), r1(y), e.boss ? 1 : 0]; });
+      if (!m.checks.length && sn.expected) for (const [k, e] of sn.expected) exp.set(k, e);
+      if (sn.baiter) { used.add(String(sn.baiter.pid)); out.b = Number(sn.baiter.pid); }
+    } else if (m.checks.length) {
+      const c = m.checks[0];
+      out.h = `${c.time} ${c.mech}`;
+      out.f = floorName(c.floor);
+      out.P = c.pids.map((pid, i) => { used.add(String(pid)); return [pid, r1(c.pts[i][0]), r1(c.pts[i][1]), 0, flagged.has(String(pid)) ? 1 : 0]; });
+    } else {
+      out.h = `${m.groups[0].time} ${m.groups[0].mech}`;
+    }
+    out.X = [...exp].map(([k, e]) => [Number(k), r1(e[0]), r1(e[1])]);
+    out.A = m.checks.flatMap((c) => Object.values(c.anchors || {}).flat()).map(([x, y]) => [r1(x), r1(y)]);
+    for (const d of m.deaths) {
+      used.add(String(d.pid));
+      out.R.push([d.ts, d.time, d.pid, plain(deathTag(d, players)), `死亡：${d.ability}`, d.hits.map((x) => `${x.time} ${x.ability} ${fmt(x.amount)}${x.overkill ? `（超過${fmt(x.overkill)}）` : ""}`).join(" ／ ")]);
+    }
+    for (const r of m.rows) { used.add(String(r.pid)); out.R.push([r.t, r.time, r.pid, "", `${r.mech}：${plain(stratWhat(r))}`, ""]); }
+    for (const g of m.groups) out.R.push([g.t, g.time, 0, "全体", `${g.mech}：${groupWhat(g)}`, ""]);
+    out.R = out.R.sort((a, b) => a[0] - b[0]).map((r) => r.slice(1));
+    return out;
+  });
+  const pl = {};
+  for (const k of used) { const a = players.get(Number(k)); if (a) pl[k] = [a.name, a.subType]; }
+  return { v: 1, t: rep.title, c: code, p: { id: p.id, k: p.kill ? 1 : 0, ph: p.lastPhase, pc: p.percent, d: p.duration }, pl, m: M };
+}
+const b64u = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+async function packShare(model) {
+  const stream = new Blob([JSON.stringify(model)]).stream().pipeThrough(new CompressionStream("deflate-raw"));
+  return b64u(new Uint8Array(await new Response(stream).arrayBuffer()));
+}
+async function unpackShare(s) {
+  const stream = new Blob([unb64u(s)]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return JSON.parse(await new Response(stream).text());
+}
+// is.gd で短縮する（JSONP。登録・キー不要）
+function shorten(longUrl) {
+  return new Promise((resolve, reject) => {
+    const cb = `__isgd${Date.now()}`;
+    const sc = document.createElement("script");
+    const done = (fn, v) => { clearTimeout(timer); delete window[cb]; sc.remove(); fn(v); };
+    const timer = setTimeout(() => done(reject, new Error("短縮サービスから応答がありません")), 10000);
+    window[cb] = (r) => (r && r.shorturl ? done(resolve, r.shorturl) : done(reject, new Error((r && r.errormessage) || "短縮できませんでした")));
+    sc.onerror = () => done(reject, new Error("短縮サービスにつながりません"));
+    sc.src = `${SHORTENER}?format=json&callback=${cb}&url=${encodeURIComponent(longUrl)}`;
+    document.head.append(sc);
+  });
+}
+function attachPullShare(data, code) {
+  for (const btn of document.querySelectorAll("[data-share-pull]")) {
+    btn.addEventListener("click", async () => {
+      const msg = btn.nextElementSibling;
+      msg.textContent = "　リンクを作っています…";
+      let link;
+      try {
+        link = redirectUri() + SHARE_PREFIX + await packShare(shareModel(data, code, Number(btn.dataset.sharePull)));
+      } catch (e) { msg.textContent = `　リンクを作れませんでした：${e.message}`; return; }
+      let note = "";
+      try { link = await shorten(link); } catch (e) { note = `（短縮できなかったので長いリンクです：${e.message}）`; }
+      try { await navigator.clipboard.writeText(link); msg.textContent = `　コピーしました：${link}${note}`; }
+      catch { msg.textContent = `　自動でコピーできませんでした。このリンクをコピーしてください：${link}${note}`; }
+    });
+  }
+}
+// 共有リンクの図（renderSnapshot と同じ描き方）
+function renderSharedMap(m, pl) {
+  if (!m.P.length) return "";
+  const cx = 100, cy = 100;
+  const all = [...m.P.map(([, x, y]) => [x, y]), ...m.E.map(([x, y]) => [x, y]), ...m.X.map(([, x, y]) => [x, y]), ...m.A];
+  const half = Math.max(20, ...all.map(([x, y]) => Math.max(Math.abs(x - cx), Math.abs(y - cy)) + 3));
+  const W = 460, k = W / (2 * half);
+  const X = (x) => ((x - cx + half) * k).toFixed(1), Y = (y) => ((y - cy + half) * k).toFixed(1);
+  const g = [`<svg viewBox="0 0 ${W} ${W}" class="map" role="img" aria-label="${esc(m.h)} の立ち位置">`,
+    `<rect width="${W}" height="${W}" fill="var(--map-bg)"/>`,
+    floorSvg(m.f ? FLOOR_BASE + m.f : null, X, Y, k), waymarkSvg(X, Y, k),
+    `<circle cx="${X(cx)}" cy="${Y(cy)}" r="${(20 * k).toFixed(1)}" fill="none" stroke="var(--map-line)"/>`,
+    `<line x1="${X(cx)}" y1="0" x2="${X(cx)}" y2="${W}" stroke="var(--map-grid)"/>`,
+    `<line x1="0" y1="${Y(cy)}" x2="${W}" y2="${Y(cy)}" stroke="var(--map-grid)"/>`,
+    `<text x="${(+X(cx) + 4).toFixed(1)}" y="14" fill="var(--muted)" font-size="12">N</text>`];
+  for (const [x, y, boss] of m.E) {
+    const [col, sz] = boss ? ["var(--boss)", 14] : ["var(--mirror)", 10];
+    g.push(`<rect x="${(+X(x) - sz / 2).toFixed(1)}" y="${(+Y(y) - sz / 2).toFixed(1)}" width="${sz}" height="${sz}" transform="rotate(45 ${X(x)} ${Y(y)})" fill="${col}"/>`);
+  }
+  for (const [x, y] of m.A) g.push(`<rect x="${(+X(x) - 5).toFixed(1)}" y="${(+Y(y) - 5).toFixed(1)}" width="10" height="10" transform="rotate(45 ${X(x)} ${Y(y)})" fill="var(--mirror)" opacity=".8"/>`);
+  const flagged = new Set(m.P.filter((q) => q[4]).map((q) => q[0]));
+  const exp = new Map(m.X.map(([pid, x, y]) => [pid, [x, y]]));
+  for (const [pid, [ex, ey]] of exp) {
+    g.push(`<circle cx="${X(ex)}" cy="${Y(ey)}" r="${(STRAT_CIRCLE_R * k).toFixed(1)}" fill="none" stroke="#fff" stroke-width="1.5" stroke-dasharray="3 3" opacity="${flagged.has(pid) ? 1 : 0.55}"/>`);
+  }
+  for (const [pid, x, y, , fl] of m.P) {
+    if (fl && exp.has(pid)) { const [ex, ey] = exp.get(pid); g.push(`<line x1="${X(x)}" y1="${Y(y)}" x2="${X(ex)}" y2="${Y(ey)}" stroke="var(--bait)" stroke-width="1.5"/>`); }
+  }
+  for (const [pid, x, y, dead, fl] of m.P) {
+    const [name, sub] = pl[pid] || ["?", ""], j = job(sub);
+    g.push(`<g><title>${esc(name)}（${esc(j)}）${dead ? "・死亡" : ""} x=${x} y=${y}</title>` +
+      (fl ? `<circle cx="${X(x)}" cy="${Y(y)}" r="${dead ? 17 : 13.5}" fill="none" stroke="var(--bait)" stroke-width="2.5"/>` : "") +
+      (dead ? `<circle cx="${X(x)}" cy="${Y(y)}" r="13.5" fill="none" stroke="var(--dead)" stroke-width="2.5"/>` : "") +
+      `<circle cx="${X(x)}" cy="${Y(y)}" r="10" fill="${roleColor(sub)}" stroke="var(--map-bg)" stroke-width="1.5"/>` +
+      `<text x="${X(x)}" y="${(+Y(y) + 4.5).toFixed(1)}" text-anchor="middle" fill="#fff" font-size="12" font-weight="700">${esc(j.slice(0, 1))}</text></g>`);
+  }
+  g.push("</svg>");
+  return `<div class="snap">${g.join("")}<p class="sub">● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 赤い輪=この攻撃で死亡 ／ ` +
+    (flagged.size ? "黄色の輪=立ち位置のずれ（黄線で担当位置とつなぐ）／ " : "") +
+    `◆紫=ボス ◆水色=鏡・砂時計など ／ ` + (exp.size ? "点線の〇=野良主流の担当位置（クリアした人の中央値）／ " : "") + "上が北</p></div>";
+}
+function renderShared(s) {
+  const who = (pid) => { const a = s.pl[pid]; return a ? `${a[0]}（${job(a[1])}）` : ""; };
+  const p = s.p;
+  const res = p.k ? `<span class="kill">クリア</span>` : `<span class="wipe">全滅</span> ${esc(p.ph)}${p.pc != null ? ` 残り${p.pc.toFixed(1)}%` : ""}`;
+  const h = [`<h2 class="title">${esc(s.t)}</h2>`,
+    `<p class="sub">共有リンク（ログイン不要の写し）・<a href="${SITE}/reports/${encodeURIComponent(s.c)}?fight=${p.id}" target="_blank" rel="noopener">FF Logsで開く</a>・` +
+    `<a href="${redirectUri()}?url=${encodeURIComponent(`${SITE}/reports/${s.c}?fight=${p.id}`)}">このツールで詳しく見る（要ログイン）</a></p>`,
+    `<h3>#${p.id} ${res}（${esc(p.d)}）</h3>`];
+  for (const m of s.m) {
+    h.push(`<h4>${esc(m.h)}</h4>`);
+    if (m.b) h.push(`<p class="sub">誘導者の可能性：<b class="bad">${esc(who(m.b))}</b></p>`);
+    h.push(renderSharedMap(m, s.pl));
+    if (m.R.length) {
+      h.push(`<div class="scroll"><table><thead><tr><th>時間</th><th>プレイヤー</th><th>内容</th></tr></thead><tbody>`);
+      for (const [tm, pid, tag, what, hits] of m.R) {
+        h.push(`<tr><td>${esc(tm)}</td><td>${pid ? esc(who(pid)) : ""}${tag ? `<span class="tag">${esc(tag)}</span>` : ""}</td>` +
+          `<td>${esc(what)}${hits ? `<div class="muted">${esc(hits)}</div>` : ""}</td></tr>`);
+      }
+      h.push("</tbody></table></div>");
+    }
+  }
+  if (!s.m.length) h.push(`<p class="sub">このプルには、図にする瞬間がありませんでした。</p>`);
+  $("#result").innerHTML = h.join("");
+}
+
 // ---------------------------------------------------------------- 起動
 async function run(url) {
   const btn = $("#go");
@@ -1018,6 +1177,7 @@ async function run(url) {
     const data = await analyze(code, fightSel);
     render(data, code);
     addShareButton(data, url);
+    attachPullShare(data, code);
     status("");
     history.replaceState(null, "", `${redirectUri()}?url=${encodeURIComponent(url)}`);
   } catch (e) {
@@ -1029,6 +1189,11 @@ async function run(url) {
 }
 
 async function init() {
+  // ログイン不要の共有リンク：# の後ろの写しをそのまま表示する
+  if (location.hash.startsWith(SHARE_PREFIX)) {
+    try { renderShared(await unpackShare(location.hash.slice(SHARE_PREFIX.length))); }
+    catch (e) { status(`共有リンクを読めませんでした（リンクが途中で切れている可能性があります）：${e.message}`, true); }
+  }
   const params = new URLSearchParams(location.search);
   let url = params.get("url");
   if (params.has("code") || params.has("error")) {
