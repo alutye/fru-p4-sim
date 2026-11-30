@@ -265,7 +265,7 @@ function floorUrl(fight, t) {
 }
 // 立ち位置図の背景の床（フィールド中心 x=100, y=100 に合わせて敷く）
 // フィールドマーカー（FF Logs にはマーカーの記録が無いので、いつもの配置を描く。fru_miss.py の WAYMARKS と同じ）
-const WAYMARK_R = 12;
+const WAYMARK_R = 9.5;  // P3 の砂時計と同じ円
 const WAYMARKS = [["A", 0, "#e04848"], ["B", 90, "#e0c040"], ["C", 180, "#4890e0"], ["D", 270, "#a060e0"],
   ["1", 45, "#e04848"], ["2", 135, "#e0c040"], ["3", 225, "#4890e0"], ["4", 315, "#a060e0"]];
 function waymarkSvg(X, Y, k) {
