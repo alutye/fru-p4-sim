@@ -36,6 +36,8 @@ HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "fflogs_config.json"
 # 野良主流の立ち位置テンプレート（strat_learn.py で作る）。無ければ立ち位置チェックはしない
 STRAT_PATH = HERE / "strat_templates.json"
+DPS_PATH = HERE / "dps_medians.json"   # 野良クリアのジョブ別・フェーズ別 rDPS の中央値（dps_learn.py で作る）
+DPS_WARN, DPS_BAD = 0.9, 0.8           # 中央値のこの割合未満を黄色・赤で出す
 STRAT_MAP_MAX = 6   # 立ち位置ずれの図を1プルに何枚まで描くか
 # 立ち位置図の背景に敷く床の画像（真上から見たもの）。matora さんの ff14sst の画像を直接読み込む
 # （このリポジトリには入れない）。画像は 1440px 四方で、円の縁（713px）がフィールドの半径20ヤルム
@@ -213,6 +215,76 @@ def fetch_all_events(api, code, fight):
     return out
 
 
+def load_dps():
+    if not DPS_PATH.exists():
+        return None
+    return json.loads(DPS_PATH.read_text(encoding="utf-8"))
+
+
+DPS_TABLE_Q = """
+query($code:String!,$f:[Int]!,$s:Float!,$e:Float!){ reportData{ report(code:$code){
+  table(fightIDs:$f,dataType:DamageDone,startTime:$s,endTime:$e) }}}"""
+
+
+def phase_windows(fight):
+    """[(フェーズid, 開始, 終了)]。終了は次のフェーズの開始（最後はプルの終わり）"""
+    tr = sorted(fight.get("phaseTransitions") or [], key=lambda x: x["startTime"])
+    if not tr:
+        return [(1, fight["startTime"], fight["endTime"])]
+    out = []
+    for i, x in enumerate(tr):
+        end = tr[i + 1]["startTime"] if i + 1 < len(tr) else fight["endTime"]
+        if end > x["startTime"]:
+            out.append((x["id"], x["startTime"], end))
+    return out
+
+
+def rdps_table(api, code, fid, s, e):
+    """その期間の rDPS [(名前, ジョブ, rDPS)]（リミットブレイクは除く）"""
+    d = api.gql(DPS_TABLE_Q, {"code": code, "f": [fid], "s": s, "e": e})["reportData"]["report"]["table"]["data"]
+    sec = max(1e-3, (e - s) / 1000)
+    return [(x["name"], x["type"], x.get("totalRDPS", x.get("total", 0)) / sec)
+            for x in d.get("entries", []) if x.get("type") not in ("LimitBreak", "Pet")]
+
+
+def median_at(m, sec):
+    """フェーズの開始から sec 秒までの rDPS の中央値（30秒ごとの値を直線でつなぐ）。無ければフェーズ全体の中央値"""
+    pts = [(k, v) for k, v, n in m.get("curve", []) if n >= 3]
+    if not pts:
+        return m["median"]
+    if sec <= pts[0][0]:
+        return pts[0][1]
+    for (k0, v0), (k1, v1) in zip(pts, pts[1:]):
+        if sec <= k1:
+            return v0 + (v1 - v0) * (sec - k0) / (k1 - k0)
+    return pts[-1][1]
+
+
+def check_dps(api, code, fight, dps, deaths, phase_name):
+    """ワイプしたプルの、フェーズごとの rDPS を野良クリアの中央値と比べる"""
+    out = []
+    wins = phase_windows(fight)
+    if wins:
+        # 最後のフェーズは、そのフェーズで最初に誰かが倒れた時点まで（全滅後の時間で薄まらないように）
+        ph, s, e = wins[-1]
+        first = min((d["ts"] for d in deaths if s <= d["ts"] < e), default=e)
+        if first - s >= 5000:
+            wins[-1] = (ph, s, first)
+    for k, (ph, s, e) in enumerate(wins):
+        med = (dps["phases"].get(str(ph)) or {}).get("jobs", {})
+        rows = []
+        partial = k == len(wins) - 1
+        for name, job, v in rdps_table(api, code, fight["id"], s, e):
+            m = med.get(job)
+            died = any(d["name"] == name and s <= d["ts"] <= e for d in deaths)
+            # 全滅したフェーズは、野良クリアの「フェーズの開始から同じ秒数まで」の中央値と比べる
+            ref = (median_at(m, (e - s) / 1000) if partial else m["median"]) if m else None
+            rows.append({"name": name, "job": job, "rdps": v, "median": ref,
+                         "n": m["n"] if m else 0, "ratio": v / ref if ref else None, "died": died})
+        out.append({"phase": phase_name(ph), "partial": partial, "sec": (e - s) / 1000, "rows": rows})
+    return out
+
+
 def load_strat():
     if not STRAT_PATH.exists():
         return None
@@ -337,6 +409,7 @@ def analyze(api, code, fight_sel, cfg):
         phase_names[p["encounterID"]] = {ph["id"]: ph["name"] for ph in p["phases"]}
     ignore = set(cfg.get("ignore_debuffs", []))
     strat_tm = load_strat()
+    dps_med = load_dps()
 
     def pname(pid):
         a = players.get(pid)
@@ -399,6 +472,11 @@ def analyze(api, code, fight_sel, cfg):
             strat = check_strat(api, code, f, strat_tm, players, npcs, abil, phase_at, snaps)
         for sn in snaps + ((strat or {}).get("snaps") or []):
             sn["floor"] = floor_url(f, sn["t"])
+        dps = None
+        if dps_med and not f["kill"] and dps_med.get("encounterID") == f["encounterID"]:
+            print("      火力を野良クリアと比較中…")
+            dps = check_dps(api, code, f, dps_med, death_rows,
+                            lambda ph: phase_names.get(f["encounterID"], {}).get(ph, f"P{ph}"))
 
         debuff_rows = []
         for e in sorted(debuffs, key=lambda e: e["timestamp"]):
@@ -421,7 +499,7 @@ def analyze(api, code, fight_sel, cfg):
             "id": f["id"], "name": f["name"], "kill": f["kill"],
             "percent": f.get("fightPercentage"), "duration": mmss(dur),
             "last_phase": last_phase, "deaths": death_rows, "debuffs": debuff_rows,
-            "snaps": snaps, "strat": strat,
+            "snaps": snaps, "strat": strat, "dps": dps,
             "link": f"{SITE}/reports/{code}?fight={f['id']}&type=deaths",
         })
     return rep, players, pulls
@@ -751,12 +829,48 @@ def render(rep, code, players, pulls):
             h.append("</table>")
         if not p["deaths"] and not p["debuffs"]:
             h.append("<div class='sub'>死亡・ミスデバフなし</div>")
+        if p.get("dps"):
+            h.append(render_dps(p["dps"]))
         if st:
             h.append(render_strat(st, players))
         h.append("</details>")
     h.append("<p class='sub'>※ 死亡と「被ダメージ上昇」「ダメージ低下」から機械的に判定しています。"
              "処理上わざと付くデバフや、他人のミスに巻き込まれた死亡も含まれるので、最終判断はプル別の詳細で確認してください。</p>")
     h.append("</body></html>")
+    return "".join(h)
+
+
+def render_dps(dps):
+    """フェーズごとの rDPS を野良クリアの中央値と比べた表（プレイヤー×フェーズ）"""
+    names = []
+    for w in dps:
+        for r in w["rows"]:
+            if r["name"] not in [n for n, _ in names]:
+                names.append((r["name"], r["job"]))
+    h = ["<h3 class='st'>火力（野良クリアの中央値との比較）</h3>"
+         "<div class='sub'>フェーズごとの rDPS と、野良クリアの同じジョブ・同じフェーズの rDPS の中央値の比。"
+         "最後のフェーズは、そのフェーズで最初に誰かが倒れた時点までの値で、野良クリアの同じ秒数までの中央値と比べる。"
+         "† はそのフェーズで倒れた人。</div><table><tr><th>プレイヤー</th><th>ジョブ</th>"]
+    for w in dps:
+        head = w["phase"].split(":")[0]
+        if w["partial"]:
+            head += f"（開始から{w['sec']:.0f}秒）"
+        h.append(f"<th>{esc(head)}</th>")
+    h.append("</tr>")
+    for name, job in names:
+        h.append(f"<tr><td>{esc(name)}</td><td>{esc(JOBS.get(job, job))}</td>")
+        for w in dps:
+            r = next((x for x in w["rows"] if x["name"] == name), None)
+            if not r:
+                h.append("<td class='dim'>-</td>")
+                continue
+            if r["ratio"] is None:
+                h.append(f"<td class='n dim'>{r['rdps']:,.0f}（比較なし）</td>")
+                continue
+            cls = "bad" if r["ratio"] < DPS_BAD else "warn" if r["ratio"] < DPS_WARN else ""
+            h.append(f"<td class='n {cls}'>{r['rdps']:,.0f}（{r['ratio'] * 100:.0f}%）{'†' if r['died'] else ''}</td>")
+        h.append("</tr>")
+    h.append("</table>")
     return "".join(h)
 
 

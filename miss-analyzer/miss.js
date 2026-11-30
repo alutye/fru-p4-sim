@@ -294,6 +294,91 @@ async function loadStrat() {
   return stratTemplates;
 }
 
+// ---------------------------------------------------------------- 火力（野良クリアの rDPS の中央値との比較。fru_miss.py の check_dps）
+const DPS_WARN = 0.9, DPS_BAD = 0.8;
+let dpsMedians;
+async function loadDps() {
+  if (dpsMedians === undefined) {
+    try {
+      const r = await fetch(`dps_medians.json?v=${encodeURIComponent(window.APP_VERSION || "")}`, { cache: "no-cache" });
+      dpsMedians = r.ok ? await r.json() : null;
+    } catch { dpsMedians = null; }
+  }
+  return dpsMedians;
+}
+const DPS_TABLE_Q = `
+query($code:String!,$f:[Int]!,$s:Float!,$e:Float!){ reportData{ report(code:$code){
+  table(fightIDs:$f,dataType:DamageDone,startTime:$s,endTime:$e) }}}`;
+// [[フェーズid, 開始, 終了]]。終了は次のフェーズの開始（最後はプルの終わり）
+function phaseWindows(f) {
+  const tr = [...(f.phaseTransitions || [])].sort((a, b) => a.startTime - b.startTime);
+  if (!tr.length) return [[1, f.startTime, f.endTime]];
+  return tr.map((x, i) => [x.id, x.startTime, i + 1 < tr.length ? tr[i + 1].startTime : f.endTime]).filter(([, s, e]) => e > s);
+}
+async function rdpsTable(code, fid, s, e) {
+  const d = (await gql(DPS_TABLE_Q, { code, f: [fid], s, e })).reportData.report.table.data;
+  const sec = Math.max(1e-3, (e - s) / 1000);
+  return (d.entries || []).filter((x) => x.type !== "LimitBreak" && x.type !== "Pet")
+    .map((x) => [x.name, x.type, (x.totalRDPS ?? x.total ?? 0) / sec]);
+}
+// フェーズの開始から sec 秒までの rDPS の中央値（30秒ごとの値を直線でつなぐ）
+function medianAt(m, sec) {
+  const pts = (m.curve || []).filter(([, , n]) => n >= 3);
+  if (!pts.length) return m.median;
+  if (sec <= pts[0][0]) return pts[0][1];
+  for (let i = 1; i < pts.length; i++) {
+    const [k0, v0] = pts[i - 1], [k1, v1] = pts[i];
+    if (sec <= k1) return v0 + (v1 - v0) * (sec - k0) / (k1 - k0);
+  }
+  return pts[pts.length - 1][1];
+}
+async function checkDps(code, f, dps, deaths, phaseName) {
+  const wins = phaseWindows(f);
+  if (wins.length) {
+    // 最後のフェーズは、そのフェーズで最初に誰かが倒れた時点まで（全滅後の時間で薄まらないように）
+    const [ph, s, e] = wins[wins.length - 1];
+    const first = Math.min(e, ...deaths.filter((d) => s <= d.ts && d.ts < e).map((d) => d.ts));
+    if (first - s >= 5000) wins[wins.length - 1] = [ph, s, first];
+  }
+  const out = [];
+  for (let k = 0; k < wins.length; k++) {
+    const [ph, s, e] = wins[k];
+    const med = ((dps.phases || {})[String(ph)] || {}).jobs || {};
+    const partial = k === wins.length - 1;
+    const rows = (await rdpsTable(code, f.id, s, e)).map(([name, jb, v]) => {
+      const m = med[jb];
+      const ref = m ? (partial ? medianAt(m, (e - s) / 1000) : m.median) : null;
+      return { name, job: jb, rdps: v, median: ref, n: m ? m.n : 0, ratio: ref ? v / ref : null,
+        died: deaths.some((d) => d.name === name && s <= d.ts && d.ts <= e) };
+    });
+    out.push({ phase: phaseName(ph), partial, sec: (e - s) / 1000, rows });
+  }
+  return out;
+}
+function renderDps(dps) {
+  const names = [];
+  for (const w of dps) for (const r of w.rows) if (!names.some(([n]) => n === r.name)) names.push([r.name, r.job]);
+  const h = [`<h4>火力（野良クリアの中央値との比較）</h4><p class="sub">フェーズごとの rDPS と、野良クリアの同じジョブ・同じフェーズの rDPS の中央値の比。` +
+    `最後のフェーズは、そのフェーズで最初に誰かが倒れた時点までの値で、野良クリアの同じ秒数までの中央値と比べる。† はそのフェーズで倒れた人。</p>`,
+    `<div class="scroll"><table><thead><tr><th>プレイヤー</th><th>ジョブ</th>`];
+  for (const w of dps) h.push(`<th>${esc(w.phase.split(":")[0])}${w.partial ? `（開始から${w.sec.toFixed(0)}秒）` : ""}</th>`);
+  h.push("</tr></thead><tbody>");
+  const fmt = (v) => Math.round(v).toLocaleString("en-US");
+  for (const [name, jb] of names) {
+    h.push(`<tr><td>${esc(name)}</td><td>${esc(job(jb))}</td>`);
+    for (const w of dps) {
+      const r = w.rows.find((x) => x.name === name);
+      if (!r) { h.push(`<td class="muted">-</td>`); continue; }
+      if (r.ratio == null) { h.push(`<td class="n muted">${fmt(r.rdps)}（比較なし）</td>`); continue; }
+      const cls = r.ratio < DPS_BAD ? "bad" : r.ratio < DPS_WARN ? "warn" : "";
+      h.push(`<td class="n ${cls}">${fmt(r.rdps)}（${(r.ratio * 100).toFixed(0)}%）${r.died ? "†" : ""}</td>`);
+    }
+    h.push("</tr>");
+  }
+  h.push("</tbody></table></div>");
+  return h.join("");
+}
+
 // snaps（死亡の瞬間の立ち位置図）には、近くに学習済みのギミックがあれば担当位置（expected）を付ける
 async function checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps = []) {
   const real = new Map([...players].filter(([, a]) => a.subType !== "LimitBreak" && a.subType !== "Unknown"));
@@ -447,10 +532,16 @@ async function analyze(code, fightSel) {
       strat = await checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps);
     }
     for (const s of [...snaps, ...((strat && strat.snaps) || [])]) s.floor = floorUrl(f, s.t);
+    const dm = await loadDps();
+    let dps = null;
+    if (dm && !f.kill && dm.encounterID === f.encounterID) {
+      status(`プル #${f.id} の火力を野良クリアと比較中…（${i + 1}/${fights.length}）`);
+      dps = await checkDps(code, f, dm, deathRows, (ph) => (phaseNames[f.encounterID] || {})[ph] || `P${ph}`);
+    }
     pulls.push({
       id: f.id, kill: f.kill, percent: f.fightPercentage, duration: mmss(f.endTime - f.startTime),
       lastPhase: (phaseNames[f.encounterID] || {})[f.lastPhase] || "",
-      deaths: deathRows, debuffs: debuffRows, snaps, strat,
+      deaths: deathRows, debuffs: debuffRows, snaps, strat, dps,
       link: `${SITE}/reports/${code}?fight=${f.id}&type=deaths`,
     });
   }
@@ -774,6 +865,7 @@ function render({ rep, players, pulls }, code) {
       h.push("</tbody></table></div>");
     }
     if (!p.deaths.length && !p.debuffs.length) h.push(`<p class="sub">死亡・ミスデバフなし</p>`);
+    if (p.dps) h.push(renderDps(p.dps));
     if (p.strat) h.push(renderStrat(p.strat, players));
     h.push("</details>");
   }
