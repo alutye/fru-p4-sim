@@ -685,38 +685,6 @@ def find_beam_baiter(pos, victims, alive):
     return best
 
 
-def summarize(players, pulls):
-    stat = {pid: Counter() for pid in players}
-    by_mech = defaultdict(Counter)
-    for p in pulls:
-        real = [d for d in p["deaths"] if not d["wipe_tail"]]
-        # 最初の死亡が巻き込み（同時多数死）なら、その人のミスとは数えない
-        if real and not real[0]["mass"] and not real[0]["baited_by"]:
-            stat[real[0]["pid"]]["first"] += 1
-        for d in p["deaths"]:
-            if d["wipe_tail"]:
-                stat[d["pid"]]["tail"] += 1
-            elif d["mass"]:
-                stat[d["pid"]]["mass"] += 1
-                by_mech[f"{d['phase']}｜{d['ability']}（同時死・巻き込み）"][d["name"]] += 1
-            elif d["baited_by"]:
-                stat[d["pid"]]["mass"] += 1
-                by_mech[f"{d['phase']}｜{d['ability']}（誘導ビームの巻き込み）"][d["name"]] += 1
-            else:
-                stat[d["pid"]]["death"] += 1
-                by_mech[f"{d['phase']}｜{d['ability']}"][d["name"]] += 1
-        for sn in p.get("snaps") or []:
-            if sn.get("baiter"):
-                stat[sn["baiter"]["pid"]]["bait"] += 1
-        for r in (p.get("strat") or {}).get("rows", []):
-            stat[r["pid"]]["strat"] += 1
-            by_mech[f"{r['phase']}｜{r['mech']}（立ち位置ずれ）"][r["name"]] += 1
-        for b in p["debuffs"]:
-            stat[b["pid"]][b["kind"]] += 1
-            by_mech[f"{b['phase']}｜{b['cause']}（{b['kind']}）"][b["name"]] += 1
-    return stat, by_mech
-
-
 # ---------------------------------------------------------------- 出力
 CSS = """
 body{font-family:'Segoe UI','Hiragino Sans','Yu Gothic UI',sans-serif;background:#15161b;color:#e6e6ea;
@@ -812,7 +780,6 @@ def render_snapshot(snap, players):
 
 
 def render(rep, code, players, pulls):
-    _, by_mech = summarize(players, pulls)
     kills = sum(p["kill"] for p in pulls)
 
     h = [f"<!DOCTYPE html><html lang='ja'><head><meta charset='utf-8'><title>ミス解析 - {esc(rep['title'])}</title>"
@@ -825,13 +792,6 @@ def render(rep, code, players, pulls):
              f"「巻き込み死」（誘導ミス等、原因が別の人の可能性）として別集計。"
              f"誘導ビームの延長線上で死んだ人も巻き込み死に数え、ビームを誘導した人を「誘導者の可能性」に出す</div>")
 
-
-    # ギミック別
-    h.append("<h2>ギミック別（どこで誰が）</h2><table><tr><th>フェーズ｜原因</th><th>回数</th><th>内訳</th></tr>")
-    for mech, c in sorted(by_mech.items(), key=lambda kv: -sum(kv[1].values()))[:40]:
-        who = "、".join(f"{esc(n)}×{k}" for n, k in c.most_common())
-        h.append(f"<tr><td>{esc(mech)}</td><td class='n'>{sum(c.values())}</td><td>{who}</td></tr>")
-    h.append("</table>")
 
     # プル別
     h.append("<h2>プル別</h2>")
