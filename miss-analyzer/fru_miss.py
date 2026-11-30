@@ -38,7 +38,8 @@ CONFIG_PATH = HERE / "fflogs_config.json"
 STRAT_PATH = HERE / "strat_templates.json"
 DPS_PATH = HERE / "dps_medians.json"   # 野良クリアのジョブ別・フェーズ別 rDPS の中央値（dps_learn.py で作る）
 DPS_WARN, DPS_BAD = 0.9, 0.8           # 中央値のこの割合未満を黄色・赤で出す
-STRAT_MAP_MAX = 6   # 立ち位置ずれの図を1プルに何枚まで描くか
+STRAT_MAP_MAX = 12  # 立ち位置ずれのある瞬間を1プルに何か所まで出すか
+MOMENT_MS = 3000    # 死亡の瞬間と、この時間以内の立ち位置の比較は同じ瞬間としてまとめる
 # 立ち位置図の背景に敷く床の画像（真上から見たもの）。matora さんの ff14sst の画像を直接読み込む
 # （このリポジトリには入れない）。画像は 1440px 四方で、円の縁（713px）がフィールドの半径20ヤルム
 FLOOR_ENCOUNTER = 1079   # 絶もうひとつの未来
@@ -363,13 +364,13 @@ def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
         mech = r.get("mech_label") or f"{abil.get(r['cp']['ability'], r['cp']['name'])}#{r['cp']['occurrence']}"
         r["mech"], r["time"] = mech, mmss(r["t"] - fight["startTime"])
         for fl in r["flags"]:
-            rows.append({"pid": fl["pid"], "name": players[fl["pid"]]["name"], "time": r["time"],
+            rows.append({"pid": fl["pid"], "name": players[fl["pid"]]["name"], "time": r["time"], "t": r["t"],
                          "phase": phase_at(fight, r["t"]), "mech": mech, "kind": fl["kind"],
                          "dev": fl["dev"], "lim": fl.get("lim"), "slot_role": fl.get("slot_role"),
                          "msg": (fl.get("msg") or "") + (f"（{players[fl['swap']]['name']}と場所が入れ替わっていた）"
                                                          if fl.get("swap") in players else "") or None,
                          "type": r["type"]})
-    groups = [{"time": r["time"], "phase": phase_at(fight, r["t"]), "mech": r["mech"], "n": len(r["group_flags"]),
+    groups = [{"time": r["time"], "t": r["t"], "phase": phase_at(fight, r["t"]), "mech": r["mech"], "n": len(r["group_flags"]),
                "role": sum(f["kind"] == "role" for f in r["group_flags"]),
                "debuff": sum(f["kind"] == "debuff" for f in r["group_flags"])} for r in checks if r["group_flags"]]
     return {"checked": len(checks), "rows": rows, "groups": groups,
@@ -718,16 +719,25 @@ def role_color(sub):
     return "#5b8def" if sub in TANKS else "#4fc27a" if sub in HEALERS else "#e0606c"
 
 
-def render_snapshot(snap, players):
+def render_snapshot(snap, players, checks=()):
     """致命打の瞬間の立ち位置を SVG で描く（上が北）。
-    点 = 致命打時点の位置、◆ = ボスと鏡・砂時計。"""
+    点 = 致命打時点の位置、◆ = ボスと鏡・砂時計。
+    checks（同じ瞬間の立ち位置の比較）があれば、その担当位置（点線の〇）とずれた人（黄色の輪・線）を重ねる。"""
     pos = snap["pos"]
     last = {aid: v[-1] for aid, v in pos.items()}
     shown = snap["players"] + [aid for aid, _, _ in snap["enemies"]]
     if not shown:
         return "<div class='sub'>座標データがありません</div>"
     cx, cy = 100.0, 100.0  # 絶・零式のフィールド中心
-    exp = snap.get("expected") or {}   # 野良主流の担当位置（クリアログの中央値）
+    exp = dict(snap.get("expected") or {})   # 野良主流の担当位置（クリアログの中央値）
+    flagged = {f["pid"] for c in checks for f in c["flags"]}
+    if checks:
+        exp = {}
+        for c in sorted(checks, key=lambda c: -len(c["flags"])):   # ずれた人の担当位置は、ずれが出た比較のものを使う
+            for pid, e in zip(c["pids"], c["expected"]):
+                if pid not in exp or (pid in flagged and any(f["pid"] == pid for f in c["flags"])):
+                    exp[pid] = e
+    extra = [p for c in checks for v in c.get("anchors", {}).values() for p in v]
     half = max([20.0] + [max(abs(last[a][1] - cx), abs(last[a][2] - cy)) + 3 for a in shown]
                + [max(abs(x - cx), abs(y - cy)) + STRAT_CIRCLE_R + 1 for x, y, _ in exp.values()])
     W = 460
@@ -747,9 +757,20 @@ def render_snapshot(snap, players):
         col, sz = ("#b48cf2", 14) if is_boss else ("#7fd4f0", 10)
         g.append(f"<rect x='{X(x) - sz / 2:.1f}' y='{Y(y) - sz / 2:.1f}' width='{sz}' height='{sz}' "
                  f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='{col}'><title>{esc(name)}</title></rect>")
+    for x, y in extra:
+        g.append(f"<rect x='{X(x) - 5:.1f}' y='{Y(y) - 5:.1f}' width='10' height='10' "
+                 f"transform='rotate(45 {X(x):.1f} {Y(y):.1f})' fill='#7fd4f0' opacity='.8'/>")
     for pid, (ex, ey, _) in exp.items():
+        if pid not in players:
+            continue
         g.append(f"<circle cx='{X(ex):.1f}' cy='{Y(ey):.1f}' r='{STRAT_CIRCLE_R * k:.1f}' fill='none' stroke='#fff' stroke-width='1.5' "
-                 f"stroke-dasharray='3 3' opacity='.7'><title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
+                 f"stroke-dasharray='3 3' opacity='{1 if pid in flagged else .55}'>"
+                 f"<title>{esc(players[pid]['name'])} の担当位置（野良主流）</title></circle>")
+    for pid in flagged:
+        if pid in pos and pid in exp:
+            _, x, y = pos[pid][-1]
+            ex, ey, _ = exp[pid]
+            g.append(f"<line x1='{X(x):.1f}' y1='{Y(y):.1f}' x2='{X(ex):.1f}' y2='{Y(ey):.1f}' stroke='#f0c060' stroke-width='1.5'/>")
     bt = snap.get("baiter")
     for pid in snap["players"]:
         a = players[pid]
@@ -757,6 +778,8 @@ def render_snapshot(snap, players):
         _, x, y = pos[pid][-1]
         dead = pid in snap["dead"]
         g.append(f"<g><title>{esc(a['name'])}（{esc(job)}）{'・死亡' if dead else ''} x={x:.1f} y={y:.1f}</title>"
+                 + (f"<circle cx='{X(x):.1f}' cy='{Y(y):.1f}' r='{17 if dead else 13.5}' fill='none' stroke='#f0c060' "
+                    f"stroke-width='2.5'/>" if pid in flagged else "")
                  + (f"<circle cx='{X(x):.1f}' cy='{Y(y):.1f}' r='13.5' fill='none' stroke='#ff3b4e' "
                     f"stroke-width='2.5'/>" if dead else "")
                  + f"<circle cx='{X(x):.1f}' cy='{Y(y):.1f}' r='10' fill='{role_color(a['subType'])}' "
@@ -764,8 +787,9 @@ def render_snapshot(snap, players):
                  f"<text x='{X(x):.1f}' y='{Y(y) + 4.5:.1f}' text-anchor='middle' fill='#fff' "
                  f"font-size='12' font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
-    legend = ("<div class='sub'>● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 外側の赤い輪=この攻撃で死亡 ／ "
-              "◆紫=ボス ◆水色=鏡・砂時計 ／ "
+    legend = ("<div class='sub'>● 青=タンク 緑=ヒーラー 赤=DPS（文字はジョブの頭文字）／ 赤い輪=この攻撃で死亡 ／ "
+              + ("黄色の輪=立ち位置のずれ（黄線で担当位置とつなぐ）／ " if flagged else "")
+              + "◆紫=ボス ◆水色=鏡・砂時計など ／ "
               + ("点線の〇=野良主流の担当位置（クリアした人の中央値）／ " if exp else "")
               + "上が北。点にカーソルを合わせると名前と座標</div>")
     bt_txt = ""
@@ -775,7 +799,9 @@ def render_snapshot(snap, players):
                f"ビームの発生源に一番近く、その延長線上（最大{bt['off']:.1f}ヤルムのずれ）に死者")
         bt_txt = (f" ／ 誘導者の可能性：<b class='bad'>{esc(a['name'])}（{esc(JOBS.get(a['subType'], ''))}）</b>"
                   f"<span class='dim'>（{why}）</span>")
-    return (f"<div class='snap'><div><b>{esc(snap['time'])} {esc(snap['ability'])}</b> の瞬間の立ち位置{bt_txt}</div>"
+    mechs = "".join(f" ／ {esc(c['mech'])}" for c in checks if c["mech"] != snap["ability"])
+    return (f"<h3 class='st'>{esc(snap['time'])} {esc(snap['ability'])}{mechs}</h3>"
+            f"<div class='snap'><div>この瞬間の立ち位置{bt_txt}</div>"
             + "".join(g) + legend + "</div>")
 
 
@@ -820,23 +846,14 @@ def render(rep, code, players, pulls):
             first += " ／ 立ち位置ずれ：" + "、".join(f"{esc(n)}×{k}" for n, k in c.most_common(3))
         h.append(f"<details><summary>#{p['id']} {res}（{p['duration']}）{first}</summary>")
         h.append(f"<div class='sub'><a href='{p['link']}' target='_blank'>このプルをFF Logsで見る</a></div>")
-        for snap in p.get("snaps") or []:
-            h.append(render_snapshot(snap, players))
-        if p["deaths"]:
-            h.append("<table><tr><th>#</th><th>時間</th><th>フェーズ</th><th>死亡者</th><th>死因</th><th>直前の被弾（最大3件）</th></tr>")
-            for d in p["deaths"]:
-                hits = "<br>".join(f"{esc(x['time'])} {esc(x['ability'])} {x['amount']:,}"
-                                   + (f" <span class='bad'>(超過{x['overkill']:,})</span>" if x["overkill"] else "")
-                                   for x in d["hits"]) or "<span class='dim'>なし</span>"
-                cls = "dim" if d["wipe_tail"] else ""
-                tag = "<span class='tag'>全滅時</span>" if d["wipe_tail"] else \
-                    (f"<span class='tag'>巻き込み（{d['mass']}人同時）</span>" if d["mass"] else
-                     f"<span class='tag'>誘導ビームの巻き込み（誘導：{esc(players[d['baited_by']]['name'])}）</span>"
-                     if d["baited_by"] else "")
-                h.append(f"<tr class='{cls}'><td class='n'>{d['n']}</td><td>{d['time']}</td><td>{esc(d['phase'])}</td>"
-                         f"<td>{esc(d['name'])}{tag}</td><td>{esc(d['ability'])}</td><td>{hits}</td></tr>")
-            h.append("</table>")
+        moments, rest = build_moments(p)
+        for m in moments:
+            h.append(render_moment(m, players))
+        if rest:
+            h.append("<h3 class='st'>そのほかの死亡</h3>" if moments else "")
+            h.append(render_deaths(rest, players))
         if p["debuffs"]:
+            h.append("<h3 class='st'>ミスのデバフ</h3>")
             h.append("<table><tr><th>時間</th><th>フェーズ</th><th>対象</th><th>デバフ</th><th>直前の被弾（原因候補）</th></tr>")
             for b in p["debuffs"]:
                 h.append(f"<tr><td>{b['time']}</td><td>{esc(b['phase'])}</td><td>{esc(b['name'])}</td>"
@@ -848,12 +865,110 @@ def render(rep, code, players, pulls):
             h.append(render_dps(p["dps"]))
         if st and st.get("mechs"):
             h.append(render_mechs(st["mechs"], players))
-        if st:
-            h.append(render_strat(st, players))
         h.append("</details>")
     h.append("<p class='sub'>※ 死亡と「被ダメージ上昇」「ダメージ低下」から機械的に判定しています。"
              "処理上わざと付くデバフや、他人のミスに巻き込まれた死亡も含まれるので、最終判断はプル別の詳細で確認してください。</p>")
     h.append("</body></html>")
+    return "".join(h)
+
+
+def build_moments(p):
+    """死亡の瞬間（立ち位置図）と、近い時刻の立ち位置の比較を1つの「瞬間」にまとめる。
+    戻り値: ([{"t", "snap", "checks", "deaths", "rows", "groups"}], どの瞬間にも入らない死亡)"""
+    st = p.get("strat") or {}
+    moments = [{"t": sn["t"], "snap": sn, "checks": [], "deaths": [], "rows": [], "groups": []} for sn in p.get("snaps") or []]
+    for c in st.get("snaps") or []:
+        near = [m for m in moments if m["snap"] and abs(m["t"] - c["t"]) <= MOMENT_MS]
+        if near:
+            min(near, key=lambda m: abs(m["t"] - c["t"]))["checks"].append(c)
+        else:
+            moments.append({"t": c["t"], "snap": None, "checks": [c], "deaths": [], "rows": [], "groups": []})
+    moments.sort(key=lambda m: m["t"])
+    for r in st.get("rows") or []:
+        m = next((m for m in moments if any(c["t"] == r["t"] for c in m["checks"])), None)
+        if m:
+            m["rows"].append(r)
+    for g in st.get("groups") or []:
+        m = min(moments, key=lambda m: abs(m["t"] - g["t"]), default=None)
+        if m and abs(m["t"] - g["t"]) <= MOMENT_MS:
+            m["groups"].append(g)
+        else:
+            moments.append({"t": g["t"], "snap": None, "checks": [], "deaths": [], "rows": [], "groups": [g]})
+    moments.sort(key=lambda m: m["t"])
+    rest = []
+    for d in p["deaths"]:
+        # 図に描いた死亡はその瞬間に。そうでなければ、致命打が一番近い瞬間（MOMENT_MS 以内）に入れる（全滅時の死亡も）
+        m = next((m for m in moments if m["snap"] and d["pid"] in m["snap"]["dead"]
+                  and abs(m["t"] - d["kill_ts"]) <= MOMENT_MS), None)
+        if m is None:
+            near = [m for m in moments if abs(d["kill_ts"] - m["t"]) <= MOMENT_MS]
+            m = min(near, key=lambda m: abs(d["kill_ts"] - m["t"])) if near else None
+        (m["deaths"] if m else rest).append(d)
+    return moments, rest
+
+
+def death_tag(d, players):
+    return ("<span class='tag'>全滅時</span>" if d["wipe_tail"] else
+            f"<span class='tag'>巻き込み（{d['mass']}人同時）</span>" if d["mass"] else
+            f"<span class='tag'>誘導ビームの巻き込み（誘導：{esc(players[d['baited_by']]['name'])}）</span>"
+            if d["baited_by"] else "")
+
+
+def death_hits(d):
+    return "<br>".join(f"{esc(x['time'])} {esc(x['ability'])} {x['amount']:,}"
+                       + (f" <span class='bad'>(超過{x['overkill']:,})</span>" if x["overkill"] else "")
+                       for x in d["hits"]) or "<span class='dim'>なし</span>"
+
+
+def render_deaths(deaths, players):
+    h = ["<table><tr><th>#</th><th>時間</th><th>フェーズ</th><th>死亡者</th><th>死因</th><th>直前の被弾（最大3件）</th></tr>"]
+    for d in deaths:
+        cls = "dim" if d["wipe_tail"] else ""
+        h.append(f"<tr class='{cls}'><td class='n'>{d['n']}</td><td>{d['time']}</td><td>{esc(d['phase'])}</td>"
+                 f"<td>{esc(d['name'])}{death_tag(d, players)}</td><td>{esc(d['ability'])}</td><td>{death_hits(d)}</td></tr>")
+    h.append("</table>")
+    return "".join(h)
+
+
+def strat_what(r):
+    return (esc(r["msg"]) if r.get("msg") else
+            f"担当位置から {r['dev']:.1f} ヤルム（クリアでは {r['lim']:.1f} 以内）" if r["kind"] == "pos" else
+            f"誘導位置（回転方向に合った側）から {r['dev']:.1f} ヤルム（クリアでは {r['lim']:.1f} 以内）"
+            if r["kind"] == "bait" else
+            f"普段は{stratpos.ROLE_NAMES[r['slot_role']]}が立つ位置にいた（担当違いの可能性）")
+
+
+def group_what(g):
+    why = ("担当（タンク・ヒーラー／DPS）の配置が逆" if g["role"] >= g["n"] / 2 else
+           "デバフごとの担当の配置が違う" if g.get("debuff", 0) >= g["n"] / 2 else "全体の位置が大きく違う")
+    return (f"{g['n']}人がクリアログと違う位置（{why}。方式の違いか全体の崩れの可能性があるため、"
+            "個人のずれには数えていません）")
+
+
+def render_moment(m, players):
+    """1つの瞬間：立ち位置図1枚と、その瞬間の死亡・判定の表"""
+    h = []
+    if m["snap"]:
+        h.append(render_snapshot(m["snap"], players, m["checks"]))
+    elif m["checks"]:
+        h.append(render_strat_map(m["checks"][0], players))
+    else:
+        h.append(f"<div class='snap'><div><b>{esc(m['groups'][0]['time'])} {esc(m['groups'][0]['mech'])}</b></div></div>")
+    rows = []
+    for d in m["deaths"]:
+        rows.append((d["ts"], d["time"], f"{esc(d['name'])}{death_tag(d, players)}",
+                     f"死亡：{esc(d['ability'])}<div class='dim'>{death_hits(d)}</div>"))
+    for r in m["rows"]:
+        a = players[r["pid"]]
+        rows.append((r["t"], r["time"], f"{esc(a['name'])}（{esc(JOBS.get(a['subType'], a['subType']))}）",
+                     f"{esc(r['mech'])}：{strat_what(r)}"))
+    for g in m["groups"]:
+        rows.append((g["t"], g["time"], "<span class='tag'>全体</span>", f"{esc(g['mech'])}：{group_what(g)}"))
+    if rows:
+        h.append("<table><tr><th>時間</th><th>プレイヤー</th><th>内容</th></tr>")
+        for _, tm, who, what in sorted(rows, key=lambda x: x[0]):
+            h.append(f"<tr><td>{tm}</td><td>{who}</td><td>{what}</td></tr>")
+        h.append("</table>")
     return "".join(h)
 
 
@@ -888,36 +1003,6 @@ def render_dps(dps):
             h.append(f"<td class='n {cls}'>{r['rdps']:,.0f}（{r['ratio'] * 100:.0f}%）{'†' if r['died'] else ''}</td>")
         h.append("</tr>")
     h.append("</table>")
-    return "".join(h)
-
-
-def render_strat(st, players):
-    h = [f"<h3 class='st'>野良主流との比較</h3><div class='sub'>死亡が発生した {st['checked']} か所のギミックで、"
-         "クリアログの担当位置と比べました。</div>"]
-    for g in st.get("groups", []):
-        why = ("担当（タンク・ヒーラー／DPS）の配置が逆" if g["role"] >= g["n"] / 2 else
-               "デバフごとの担当の配置が違う" if g.get("debuff", 0) >= g["n"] / 2 else "全体の位置が大きく違う")
-        h.append(f"<div class='sub'><span class='tag'>全体</span> {g['time']} {esc(g['mech'])}：{g['n']}人がクリアログと違う位置"
-                 f"（{why}。方式の違いか全体の崩れの可能性があるため、個人のずれには数えていません）</div>")
-    if not st["checked"]:
-        h.append("<div class='sub'>死亡が発生したギミックに、比べられるもの（学習済みのギミック）はありませんでした。</div>")
-        return "".join(h)
-    if not st["rows"]:
-        h.append("<div class='sub'>個人の大きな立ち位置のずれはありませんでした。</div>")
-        return "".join(h)
-    h.append("<table><tr><th>時間</th><th>フェーズ</th><th>ギミック</th><th>プレイヤー</th><th>内容</th></tr>")
-    for r in st["rows"]:
-        what = (esc(r["msg"]) if r.get("msg") else
-                f"担当位置から {r['dev']:.1f} ヤルム（クリアでは {r['lim']:.1f} 以内）" if r["kind"] == "pos" else
-                f"誘導位置（回転方向に合った側）から {r['dev']:.1f} ヤルム（クリアでは {r['lim']:.1f} 以内）"
-                if r["kind"] == "bait" else
-                f"普段は{stratpos.ROLE_NAMES[r['slot_role']]}が立つ位置にいた（担当違いの可能性）")
-        a = players[r["pid"]]
-        h.append(f"<tr><td>{r['time']}</td><td>{esc(r['phase'])}</td><td>{esc(r['mech'])}</td>"
-                 f"<td>{esc(a['name'])}（{esc(JOBS.get(a['subType'], a['subType']))}）</td><td>{what}</td></tr>")
-    h.append("</table>")
-    for r in st["snaps"]:
-        h.append(render_strat_map(r, players))
     return "".join(h)
 
 
@@ -965,7 +1050,7 @@ def render_strat_map(r, players):
                  f"font-weight='700'>{esc(job[:1])}</text></g>")
     g.append("</svg>")
     type_txt = f"（型{r['type']}）" if isinstance(r["type"], int) else ""
-    return (f"<div class='snap'><div><b>{esc(r['time'])} {esc(r['mech'])}</b>{type_txt} ずれ：{names}</div>"
+    return (f"<h3 class='st'>{esc(r['time'])} {esc(r['mech'])}</h3><div class='snap'><div>この瞬間の立ち位置{type_txt}（ずれ：{names}）</div>"
             + "".join(g) + "<div class='sub'>● 実際の位置（黄色の輪=ずれた人）／ 点線の〇=野良主流の担当位置（クリアした人の中央値。"
             "黄線でずれた人とつなぐ）／ "
             "◆ ギミックのオブジェクト ／ 上が北</div></div>")
