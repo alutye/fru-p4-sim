@@ -340,7 +340,8 @@ def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
     run = stratpos.Run(events, real_players, npcs, fight["startTime"])
     # テンプレートとの比較に、ギミック別の判定（シンソイルセヴァー）を加えて時刻順に並べる。
     # 立ち位置ずれは、死亡が発生したギミックだけを見る
-    checks = sorted(stratpos.check_run(tm, run, only_deaths=True)
+    stack = [r for r in stratpos.stack_check(events, run) if run.death_near(r["t"])]
+    checks = sorted(stratpos.drop_overlaps(stratpos.check_run(tm, run, only_deaths=True), stack) + stack
                     + [r for r in stratpos.fof_check(events, run) + stratpos.apoc_check(events, run)
                        + stratpos.tower_check(events, run)
                        if run.death_near(r["t"])], key=lambda r: r["t"])

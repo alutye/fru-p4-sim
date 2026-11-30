@@ -63,6 +63,8 @@ SIG_DEBUFFS = {
 }
 DEATH_PRE_MS = 500         # only_deaths：ギミックが当たったこの時間前から
 DEATH_POST_MS = 3000       #   この時間後までに死亡があれば「死亡が発生したギミック」
+SIG_DEATH_LEAD_MS = 1000   # only_deaths：デバフはギミックと致命打の早い方のこの時間前で見る
+OVERKILL_NEAR_MS = 1500    # only_deaths：ギミックの前後この時間以内に致命打があれば、その瞬間の立ち位置で比べる
 HM_WINDOW_MS = 25000       # 頭上マーカーは、ついてからこの時間を「ついている」とみなす（ログに消えた記録が無い）
 SIG_LEAD_MS = 500          # この時間前についていたデバフで見る（解決と同時に消えるデバフのため）
 SIG_MAJ = 0.9              # 担当位置のクリアの人のこの割合以上が持っていた（持っていなかった）デバフを条件にする
@@ -97,6 +99,7 @@ class Run:
         self.deaths = {}                   # pid -> 死亡時刻
         self.rotations = []                # [(x, y, 開始時刻, 終了時刻, +1/-1)]
         self.debuffs = defaultdict(list)   # pid -> [[デバフの種類, つく時刻, 消える時刻]]（SIG_DEBUFFS のみ）
+        self.overkills = []                # プレイヤーに致命打（オーバーキル）が当たった時刻
         last, cnt = {}, Counter()
         helper_casts = defaultdict(list)   # (id, instance, ability) -> [(ts, x, y, facing)]
         for e in events:
@@ -133,6 +136,8 @@ class Run:
                             d[2] = e["timestamp"]
                             break
             if e.get("type") == "damage" and e.get("targetID") in players and e.get("sourceID") not in players:
+                if e.get("overkill"):
+                    self.overkills.append(e["timestamp"])
                 a = e.get("abilityGameID")
                 if a is None or a >= 500000:   # DoT の合算など
                     continue
@@ -409,12 +414,12 @@ def sig_ok(rule, own):
     return have <= own and not (lack & own)
 
 
-def _match(cp, run, t, pts, pids):
+def _match(cp, run, t, pts, pids, sig_t=None):
     """チェックポイント cp の型（テンプレート）に t 時点の立ち位置を重ね、各人を担当位置に割り当てる。
     戻り値: (best, 各人の担当位置からのずれ, 各人の担当位置 [(x, y, 範囲の半径)])"""
     anc = run.anchors(t)
     roles = [role_type(run.players[p]["subType"]) for p in pids]
-    own = [run.debuffs_at(p, t) for p in pids]
+    own = [run.debuffs_at(p, t if sig_t is None else sig_t) for p in pids]   # デバフはギミックの時刻で見る
     best = None
     for ti, tp in enumerate(cp["templates"]):
         slots = [tuple(s) for s in tp["slots"]]
@@ -531,14 +536,21 @@ def check_run(templates, run, only_deaths=False):
             continue
         if (not run.death_near(t)) if only_deaths else t > fd:
             continue
-        ts = t - 1 if only_deaths else t   # 当たった瞬間に倒れた人も含める
+        ts = t
+        if only_deaths:
+            # 倒れた人も含めるため直前の座標で見る。前後 OVERKILL_NEAR_MS に致命打があれば、その瞬間の立ち位置で比べる
+            ok = [k for k in run.overkills if abs(k - t) <= OVERKILL_NEAR_MS]
+            ts = (min(ok) if ok else t) - 1
         pts, pids = run.snapshot(ts)
         if len(pts) < 6:
             continue
         seen.append(t)
         anc = run.anchors(ts)
         roles = [role_type(run.players[p]["subType"]) for p in pids]
-        best, res, expected = _match(cp, run, ts, pts, pids)
+        # デバフはギミックの時刻で見る。死亡が発生したギミックは、失敗でデバフが先に消えることがあるので、
+        # ギミックと致命打の早い方の SIG_DEATH_LEAD_MS 前で見る
+        sig_t = min(t, ts + 1) - SIG_DEATH_LEAD_MS if only_deaths else t
+        best, res, expected = _match(cp, run, ts, pts, pids, sig_t=sig_t)
         tp, asg = best["tp"], best["asg"]
         flags = []
         baits = {i: (spot, dev, lim) for i, spot, dev, lim in _rot_baits(cp, run, ts, pts, pids)}
@@ -563,7 +575,7 @@ def check_run(templates, run, only_deaths=False):
         bs = cp.get("bait_sigs") or {}
         spots = _unbaited(cp, run, ts, pts) if bs else []
         if spots:
-            sig = bait_sig(run, pids, ts)
+            sig = bait_sig(run, pids, sig_t)
             miss = [i for i, p in enumerate(pids) if sig[p] in bs and i not in baits]
             for i in miss:
                 sp = min(spots, key=lambda q: math.dist(pts[i], q[:2]))
@@ -574,7 +586,7 @@ def check_run(templates, run, only_deaths=False):
                               "msg": f"{bs[sig[pids[i]]]}の人は砂時計を誘導するはずが、誘導していなかった"
                                      f"（誘導位置から {math.dist(pts[i], sp[:2]):.1f} ヤルム）"})
         group = len(flags) >= GROUP_MIN
-        out.append({"cp": cp, "t": t, "pids": pids, "pts": pts, "expected": expected,
+        out.append({"cp": cp, "t": ts + 1 if only_deaths else t, "pids": pids, "pts": pts, "expected": expected,
                     "type": best["ti"] + 1, "flags": [] if group else flags,
                     "group_flags": flags if group else [], "anchors": anc})
     return out
@@ -1118,3 +1130,68 @@ def tower_check(events, run):
                     "type": "塔", "flags": [{"pid": late, "kind": "tower", "dev": d0, "msg": msg}], "group_flags": [],
                     "anchors": {"tower": towers}, "mech_label": f"{TOWER_NAME}（{where}の塔で大爆発）"})
     return out
+
+
+# ---------------------------------------------------------------- ギミック別：頭割りの人数不足（ダークウォタガ）
+# 頭割り1つに入るのはクリアでは必ず4人。頭割りで誰かが倒れたとき、人数が足りなかった頭割りについて、入らなかった人がまとまっていて、
+# 対象の人だけがそこから離れていたら「対象の人が組から離れていた」、そうでなければ対象から離れていた人を出す。
+# この判定が出た瞬間は、テンプレートとの比較のずれは出さない（左右の取り違えで別の人が出やすいため）
+STACK_HITS = {40271: 1002461}      # ダークウォタガ（命中）: ディレイスペル：ダークウォタガ（対象のデバフ）
+STACK_SIZE = 4
+STACK_FAR = 6.0                    # 対象と組の中心がこれより離れていたら「組から離れていた」（ヤルム）
+STACK_GROUP = 6.0                  # 入らなかった人がこの距離以内にまとまっていれば「組」とみなす（ヤルム）
+STACK_NAME = "ダークウォタガ（頭割り）"
+
+
+def stack_check(events, run):
+    out = []
+    for o in run.occ:
+        if o["a"] not in STACK_HITS:
+            continue
+        t, debuff = o["t"], STACK_HITS[o["a"]]
+        dmg = [e for e in events if e.get("type") == "damage" and e.get("abilityGameID") == o["a"]
+               and t <= e["timestamp"] <= t + 1500 and e.get("targetID") in run.players]
+        if not any(e.get("overkill") for e in dmg):   # 頭割りで誰かが倒れたときだけ見る
+            continue
+        hit = {e["targetID"] for e in dmg}
+        holders = sorted({e["targetID"] for e in events if e.get("type") == "removedebuff" and e.get("abilityGameID") == debuff
+                          and abs(e["timestamp"] - t) <= 1500 and e.get("targetID") in run.players})
+        pts, pids = run.snapshot(t - 300)
+        pos = dict(zip(pids, pts))
+        holders = [h for h in holders if h in pos]
+        if not holders:
+            continue
+        near = {p: min(holders, key=lambda h: math.dist(pos[p], pos[h])) for p in hit if p in pos}
+        flags, exp = [], {p: (pos[p][0], pos[p][1], 0.8) for p in pids}
+        for h in holders:
+            n = sum(1 for p in near.values() if p == h)
+            if n >= STACK_SIZE:
+                continue
+            others = [p for p in pids if p not in hit]
+            if not others:
+                continue
+            cen = (sum(pos[p][0] for p in others) / len(others), sum(pos[p][1] for p in others) / len(others))
+            spread = max(math.dist(pos[p], cen) for p in others)
+            dh = math.dist(pos[h], cen)
+            if dh > STACK_FAR and spread <= STACK_GROUP:
+                exp[h] = (cen[0], cen[1], 3.0)
+                flags.append({"pid": h, "kind": "stack", "dev": dh,
+                              "msg": f"頭割りの対象なのに、組（{len(others)}人）から{dh:.1f}ヤルム離れていた（頭割りに入ったのは{n}人）"})
+            else:
+                for p in others:
+                    d = math.dist(pos[p], pos[h])
+                    if d > STACK_FAR:
+                        exp[p] = (pos[h][0], pos[h][1], 3.0)
+                        flags.append({"pid": p, "kind": "stack", "dev": d,
+                                      "msg": f"頭割りに入っていなかった（対象から{d:.1f}ヤルム。頭割りに入ったのは{n}人）"})
+        if flags:
+            out.append({"cp": {"name": STACK_NAME, "occurrence": o["k"], "ability": None}, "t": t, "pids": pids, "pts": pts,
+                        "expected": [exp[p] for p in pids], "type": "頭割り", "flags": flags, "group_flags": [],
+                        "anchors": {}, "mech_label": f"{STACK_NAME}（{o['k']}回目・人数不足）"})
+    return out
+
+
+def drop_overlaps(checks, special):
+    """専用の判定（頭割り）が出た瞬間の、テンプレートとの比較を除く"""
+    ts = [r["t"] for r in special]
+    return [r for r in checks if not any(abs(r["t"] - s) <= SAME_MOMENT_MS for s in ts)]
