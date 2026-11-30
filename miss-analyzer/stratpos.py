@@ -37,6 +37,9 @@ ROT_LEAD_MS = 10000        # 回転が始まるこの時間前から回転方向
 ROT_BAIT_NEAR = 5.0        # オブジェクトからこの距離以内の一番近い人を誘導役とみなす（ヤルム）
 ROT_BAIT_MIN_N = 10        # 学習に必要な誘導の件数
 ROT_BAIT_TIGHT = 2.0       # 誘導位置のばらつき（90%点）がこれ以下なら使う（ヤルム）
+BAIT_SIG_RATE = 0.9        # このデバフの人がクリアのこの割合以上で誘導していたら「必ず誘導する役」
+BAIT_SIG_MIN_N = 10        # その学習に必要な件数
+BAIT_SPOT_NEAR = 3.0       # 誘導されなかった砂時計の誘導位置からこの距離以内に割り当てられた人の「ずれ」は出さない
 ROT_BAIT_MIN_DEV = 1.5     # 誘導役のずれは、ばらつき（90%点）+ 0.5 かこの値の大きい方を超えたら「ずれ」
 
 # 照合の閾値
@@ -447,6 +450,26 @@ def _local_frame(a, sign):
     return u, v
 
 
+def bait_sig(run, pids, t):
+    """誘導役の判定に使うデバフの組（全員についているデバフは除く）。{pid: "a+b+…"}"""
+    own = {p: run.debuffs_at(p, t) for p in pids}
+    common = set.intersection(*own.values()) if own else set()
+    return {p: "+".join(sorted(d - common)) for p, d in own.items()}
+
+
+def _unbaited(cp, run, t, pts):
+    """誘導されなかった回転するオブジェクトの誘導位置 [(x, y, 範囲の半径)]"""
+    rb = cp.get("rot_bait") or {}
+    out = []
+    for kind, a, sign in run.rot_anchors(t):
+        if kind not in rb or any(math.dist(p, a) <= ROT_BAIT_NEAR for p in pts):
+            continue
+        (lu, lv), r = rb[kind]["offset"], rb[kind]["p90"]
+        u, v = _local_frame(a, sign)
+        out.append((a[0] + lu * u[0] + lv * v[0], a[1] + lu * u[1] + lv * v[1], max(RANGE_MIN, r)))
+    return out
+
+
 def _rot_baits(cp, run, t, pts, pids):
     """回転するオブジェクトの誘導役（一番近い人）と、学習済みの誘導位置。
     戻り値: [(誘導役の番号 i, 誘導位置 (x, y, 範囲の半径), ずれ, 許容)]"""
@@ -535,6 +558,21 @@ def check_run(templates, run, only_deaths=False):
                               "msg": sig_msg(cp, best["ss"][j], best["own"][i], best["ss"])})
             elif best["sr"][j] and best["sr"][j] != roles[i]:
                 flags.append({"pid": pids[i], "kind": "role", "slot_role": best["sr"][j], "dev": res[i]})
+        # 必ず誘導するデバフの人が誘導せず、誘導されなかった砂時計があれば、その人を出す
+        # （その誘導位置に割り当てられた別の人の「ずれ」は出さない）
+        bs = cp.get("bait_sigs") or {}
+        spots = _unbaited(cp, run, ts, pts) if bs else []
+        if spots:
+            sig = bait_sig(run, pids, ts)
+            miss = [i for i, p in enumerate(pids) if sig[p] in bs and i not in baits]
+            for i in miss:
+                sp = min(spots, key=lambda q: math.dist(pts[i], q[:2]))
+                flags = [f for f in flags if not (f["kind"] == "pos" and math.dist(expected[pids.index(f["pid"])][:2], sp[:2]) <= BAIT_SPOT_NEAR)]
+                expected[i] = sp
+                flags = [f for f in flags if f["pid"] != pids[i]]
+                flags.append({"pid": pids[i], "kind": "bait", "dev": math.dist(pts[i], sp[:2]), "lim": sp[2],
+                              "msg": f"{bs[sig[pids[i]]]}の人は砂時計を誘導するはずが、誘導していなかった"
+                                     f"（誘導位置から {math.dist(pts[i], sp[:2]):.1f} ヤルム）"})
         group = len(flags) >= GROUP_MIN
         out.append({"cp": cp, "t": t, "pids": pids, "pts": pts, "expected": expected,
                     "type": best["ti"] + 1, "flags": [] if group else flags,
@@ -665,6 +703,9 @@ def learn_checkpoint(key, hits, runs, names):
                               for d in sorted(ds)}
     if rot_bait:
         cp["rot_bait"] = rot_bait
+        bs = _learn_bait_sigs(hits, runs, names)
+        if bs:
+            cp["bait_sigs"] = bs
     return cp, log + rot_log
 
 
@@ -693,6 +734,35 @@ def _learn_rot_bait(hits, runs):
         if ok:
             out[kind] = {"offset": [round(m[0], 2), round(m[1], 2)], "p90": round(p90, 2), "n": len(v)}
     return out, log
+
+
+def _learn_bait_sigs(hits, runs, names):
+    """回転するオブジェクトを「必ず誘導する」デバフの組 {"a+b": "表示名"}（そのデバフの人が BAIT_SIG_RATE 以上で誘導）"""
+    tot, bait = Counter(), Counter()
+    for ri, t in hits:
+        r = runs[ri]
+        pts, pids = r.snapshot(t)
+        if len(pts) != 8:
+            continue
+        sig = bait_sig(r, pids, t)
+        baiters = set()
+        for _, a, _ in r.rot_anchors(t):
+            i = min(range(len(pts)), key=lambda k: math.dist(pts[k], a))
+            if math.dist(pts[i], a) <= ROT_BAIT_NEAR:
+                baiters.add(pids[i])
+        for p in pids:
+            if sig[p]:
+                tot[sig[p]] += 1
+                bait[sig[p]] += p in baiters
+    out = {}
+    for k, n in tot.items():
+        if n >= BAIT_SIG_MIN_N and bait[k] / n >= BAIT_SIG_RATE:
+            ids = k.split("+")
+            base = lambda d: int(d.split("@")[0])
+            nm = [names.get(base(d), d) for d in ids]
+            named = [x for x in nm if not str(x).startswith("Unknown")] or nm
+            out[k] = "・".join(f"「{x}」" for x in named)
+    return out
 
 
 def checkpoint_keys(runs, names):

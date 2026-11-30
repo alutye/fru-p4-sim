@@ -12,7 +12,7 @@ const StratPos = (() => {
   const POS_MAX_AGE_MS = 3000;
   // 回転するギミック（P3 時間圧縮の砂時計など）。stratpos.py の ROT_* と同じ
   const ROT_GAP_MS = 2500, ROT_MIN_CASTS = 3, ROT_MIN_TURN = 30, ROT_NEAR = 1.0, ROT_LEAD_MS = 10000;
-  const ROT_BAIT_NEAR = 5.0, ROT_BAIT_MIN_DEV = 1.5;  // 回転するオブジェクトの誘導役（stratpos.py と同じ）
+  const ROT_BAIT_NEAR = 5.0, ROT_BAIT_MIN_DEV = 1.5, BAIT_SPOT_NEAR = 3.0;  // 回転するオブジェクトの誘導役（stratpos.py と同じ）
   const pmod = (a, m) => ((a % m) + m) % m;  // Python の % と同じ（負にならない）
   const MIN_DEV = 3.0;
   const SPREAD_K = 1.5;
@@ -183,6 +183,27 @@ const StratPos = (() => {
       const [u, v] = localFrame(a, sign);
       const spot = [a[0] + lu * u[0] + lv * v[0], a[1] + lu * u[1] + lv * v[1]];
       out.push([i, [spot[0], spot[1], Math.max(RANGE_MIN, r)], dist(pts[i], spot), Math.max(ROT_BAIT_MIN_DEV, r + 0.5)]);
+    }
+    return out;
+  }
+
+  // 誘導役の判定に使うデバフの組（全員についているデバフは除く）（stratpos.py の bait_sig）
+  function baitSig(run, pids, t) {
+    const own = new Map(pids.map((p) => [p, debuffsAt(run, p, t)]));
+    const sets = [...own.values()];
+    const common = sets.length ? new Set([...sets[0]].filter((d) => sets.every((x) => x.has(d)))) : new Set();
+    return new Map([...own].map(([p, d]) => [p, [...d].filter((x) => !common.has(x)).sort().join("+")]));
+  }
+
+  // 誘導されなかった回転するオブジェクトの誘導位置（stratpos.py の _unbaited）
+  function unbaited(cp, run, t, pts) {
+    const rb = cp.rot_bait || {};
+    const out = [];
+    for (const [kind, a, sign] of rotAnchors(run, t)) {
+      if (!(kind in rb) || pts.some((p) => dist(p, a) <= ROT_BAIT_NEAR)) continue;
+      const [lu, lv] = rb[kind].offset, r = rb[kind].p90;
+      const [u, v] = localFrame(a, sign);
+      out.push([a[0] + lu * u[0] + lv * v[0], a[1] + lu * u[1] + lv * v[1], Math.max(RANGE_MIN, r)]);
     }
     return out;
   }
@@ -374,6 +395,23 @@ const StratPos = (() => {
         else if (!sigOk(best.ss[j], best.own[i])) flags.push({ pid: pids[i], kind: "debuff", dev: res[i], msg: sigMsg(cp, best.ss[j], best.own[i], best.ss) });
         else if (best.sr[j] && best.sr[j] !== roles[i]) flags.push({ pid: pids[i], kind: "role", slotRole: best.sr[j], dev: res[i] });
       });
+      // 必ず誘導するデバフの人が誘導せず、誘導されなかった砂時計があれば、その人を出す
+      const bs = cp.bait_sigs || {};
+      const spots = Object.keys(bs).length ? unbaited(cp, run, ts, pts) : [];
+      let fl = flags;
+      if (spots.length) {
+        const sig = baitSig(run, pids, ts);
+        pids.forEach((p, i) => {
+          if (!(sig.get(p) in bs) || baits.has(i)) return;
+          const sp = spots.reduce((a, q) => (dist(pts[i], q) < dist(pts[i], a) ? q : a));
+          fl = fl.filter((f) => !(f.kind === "pos" && dist(expected[pids.indexOf(f.pid)], sp) <= BAIT_SPOT_NEAR));
+          expected[i] = sp;
+          fl = fl.filter((f) => f.pid !== p);
+          const d = dist(pts[i], sp);
+          fl.push({ pid: p, kind: "bait", dev: d, lim: sp[2], msg: `${bs[sig.get(p)]}の人は砂時計を誘導するはずが、誘導していなかった（誘導位置から ${d.toFixed(1)} ヤルム）` });
+        });
+      }
+      if (fl !== flags) { flags.length = 0; flags.push(...fl); }
       const group = flags.length >= GROUP_MIN;
       out.push({ cp, t, pids, pts, expected, type: best.ti + 1, flags: group ? [] : flags, groupFlags: group ? flags : [], anchors: anc });
     }
