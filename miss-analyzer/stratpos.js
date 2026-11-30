@@ -688,5 +688,48 @@ const StratPos = (() => {
     return out;
   }
 
-  return { makeRun, checkRun, expectedAt, fofCheck, apocCheck, deathNear, ROLE_NAMES };
+  // ---------------------------------------------------------------- ギミック別：塔の人数不足（P1 バーンストライク）（stratpos.py の tower_check）
+  const TOWER_FAIL_IDS = new Set([40136]), TOWER_SOAK_IDS = new Set([40125, 40126, 40127, 40135]), TOWER_TANK_IDS = new Set([40169]);
+  const TOWER_WINDOW_MS = 5000, TOWER_NAME = "バーンストライクの塔";
+  const DIRS = ["北", "北東", "東", "南東", "南", "南西", "西", "北西"];
+  const dirName = (p) => DIRS[Math.floor((((Math.atan2(p[0] - CENTER[0], -(p[1] - CENTER[1])) * 180 / Math.PI) % 360 + 360) % 360 + 22.5) / 45) % 8];
+  const srcXY = (e) => (e.sourceResources && "x" in e.sourceResources ? [e.sourceResources.x / 100, e.sourceResources.y / 100] : null);
+
+  function towerCheck(events, run) {
+    const out = [];
+    const fails = events.filter((e) => e.type === "cast" && TOWER_FAIL_IDS.has(e.abilityGameID) && srcXY(e));
+    fails.forEach((fe, idx) => {
+      const T = srcXY(fe), tf = fe.timestamp;
+      const casts = events.filter((e) => e.type === "cast" && TOWER_SOAK_IDS.has(e.abilityGameID) && tf - TOWER_WINDOW_MS <= e.timestamp && e.timestamp <= tf);
+      const same = casts.filter((e) => srcXY(e) && dist(srcXY(e), T) <= 1.0);
+      if (!same.length) return;
+      const last = same[same.length - 1], tc = last.timestamp;
+      const towers = casts.filter((e) => srcXY(e)).map(srcXY);
+      const dmg = events.filter((e) => e.type === "damage" && tc <= e.timestamp && e.timestamp <= tc + 1500 && run.players.has(e.targetID));
+      const busy = new Set(dmg.filter((e) => TOWER_SOAK_IDS.has(e.abilityGameID) || TOWER_TANK_IDS.has(e.abilityGameID)).map((e) => e.targetID));
+      const here = dmg.filter((e) => e.abilityGameID === last.abilityGameID).map((e) => e.targetID);
+      const hereT = dmg.filter((e) => e.abilityGameID === last.abilityGameID).map((e) => e.timestamp);
+      const t = hereT.length ? Math.min(...hereT) : tc + 600;
+      const { pts, pids } = snapshot(run, t);
+      const pos = new Map(pids.map((p, i) => [p, pts[i]]));
+      const cand = pids.filter((p) => !busy.has(p));
+      if (!cand.length) return;
+      const late = cand.reduce((a, p) => (dist(pos.get(p), T) < dist(pos.get(a), T) ? p : a));
+      const d0 = dist(pos.get(late), T);
+      const L = snapshot(run, tf), li = L.pids.indexOf(late);
+      const d1 = li >= 0 ? dist(L.pts[li], T) : null;
+      const where = dirName(T);
+      const msg = `${where}の塔（${here.length}人しか入っていなかった）に入るのが遅れた可能性：塔の解決の瞬間に塔の中心から${d0.toFixed(1)}ヤルム` +
+        (d1 != null ? `（大爆発の時点で${d1.toFixed(1)}ヤルム）` : "");
+      const fb = events.filter((e) => e.type === "damage" && TOWER_FAIL_IDS.has(e.abilityGameID) && e.timestamp >= tf).map((e) => e.timestamp);
+      const tb = fb.length ? Math.min(...fb) : tf;
+      out.push({ cp: { name: TOWER_NAME, occurrence: idx + 1, ability: null }, t: tb, pids, pts,
+        expected: pids.map((p) => (p === late ? [T[0], T[1], 3.0] : [pos.get(p)[0], pos.get(p)[1], 0.8])), type: "塔",
+        flags: [{ pid: late, kind: "tower", dev: d0, msg }], groupFlags: [], anchors: { tower: towers },
+        mechLabel: `${TOWER_NAME}（${where}の塔で大爆発）` });
+    });
+    return out;
+  }
+
+  return { makeRun, checkRun, expectedAt, fofCheck, apocCheck, towerCheck, deathNear, ROLE_NAMES };
 })();
