@@ -27,7 +27,7 @@ const StratPos = (() => {
     1002253, 1002255, 1004160, 1004161,            // P4 光と闇の竜詩
     1003263, 1003264, 1004174, 1002463, 1004208,   // P4 時間結晶
   ]);
-  const DEATH_PRE_MS = 500, DEATH_POST_MS = 3000;  // stratpos.py の death_near
+  const DEATH_PRE_MS = 500, DEATH_POST_MS = 3000, OVERKILL_NEAR_MS = 1500, SIG_DEATH_LEAD_MS = 1000;  // stratpos.py の death_near
   const deathNear = (run, t) => [...run.deaths.values()].some((d) => t - DEATH_PRE_MS <= d && d <= t + DEATH_POST_MS);
   const HM_WINDOW_MS = 25000;  // 頭上マーカーは、ついてからこの時間を「ついている」とみなす
   const SIG_LEAD_MS = 500, SIG_MAJ = 0.9, SIG_MIN_N = 5, SIG_PEN = 4.0;
@@ -44,7 +44,7 @@ const StratPos = (() => {
 
   // ---------------------------------------------------------------- イベントから座標などを取り出す
   function makeRun(events, players, npcs, start) {
-    const tracks = new Map(), ntracks = new Map(), occ = [], deaths = new Map(), debuffs = new Map();
+    const tracks = new Map(), ntracks = new Map(), occ = [], deaths = new Map(), debuffs = new Map(), overkills = [];
     const last = new Map(), cnt = new Map();
     const push = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
     const helperCasts = new Map();  // "id:instance:ability" -> [[ts, x, y, facing]]
@@ -79,6 +79,7 @@ const StratPos = (() => {
         }
       }
       if (e.type === "damage" && players.has(e.targetID) && !players.has(e.sourceID)) {
+        if (e.overkill) overkills.push(e.timestamp);
         const a = e.abilityGameID;
         if (a == null || a >= 500000) continue;
         if (last.has(a) && e.timestamp - last.get(a) <= OCC_GAP_MS) { last.set(a, e.timestamp); continue; }
@@ -105,7 +106,7 @@ const StratPos = (() => {
         if (c) run = [c];
       }
     }
-    return { players, tracks, ntracks, occ, deaths, start, rotations, debuffs };
+    return { players, tracks, ntracks, occ, deaths, start, rotations, debuffs, overkills };
   }
 
   // t の少し前についていたギミックのデバフ（gameID の Set）
@@ -372,13 +373,17 @@ const StratPos = (() => {
       const t = occ.get(`${cp.ability}:${cp.occurrence}`);
       if (t == null || seen.some((s) => Math.abs(t - s) <= SAME_MOMENT_MS)) continue;
       if (onlyDeaths ? !deathNear(run, t) : t > fd) continue;
-      const ts = onlyDeaths ? t - 1 : t;  // 当たった瞬間に倒れた人も含める
+      // 倒れた人も含めるため直前の座標で見る。前後 OVERKILL_NEAR_MS に致命打があれば、その瞬間の立ち位置で比べる
+      const ok = onlyDeaths ? run.overkills.filter((k) => Math.abs(k - t) <= OVERKILL_NEAR_MS) : [];
+      const ts = onlyDeaths ? (ok.length ? Math.min(...ok) : t) - 1 : t;
       const { pts, pids } = snapshot(run, ts);
       if (pts.length < 6) continue;
       seen.push(t);
       const anc = anchors(run, ts);
       const roles = pids.map((p) => roleType(run.players.get(p).subType));
-      const { best, res, expected } = match(cp, run, ts, pts, pids);
+      // デバフはギミックの時刻で見る。死亡が発生したギミックは、ギミックと致命打の早い方の SIG_DEATH_LEAD_MS 前で見る
+      const sigT = onlyDeaths ? Math.min(t, ts + 1) - SIG_DEATH_LEAD_MS : t;
+      const { best, res, expected } = match(cp, run, ts, pts, pids, sigT);
       const { tp, asg } = best;
       const flags = [];
       const baits = new Map(rotBaits(cp, run, ts, pts).map(([i, spot, dev, lim]) => [i, { spot, dev, lim }]));
@@ -400,7 +405,7 @@ const StratPos = (() => {
       const spots = Object.keys(bs).length ? unbaited(cp, run, ts, pts) : [];
       let fl = flags;
       if (spots.length) {
-        const sig = baitSig(run, pids, ts);
+        const sig = baitSig(run, pids, sigT);
         pids.forEach((p, i) => {
           if (!(sig.get(p) in bs) || baits.has(i)) return;
           const sp = spots.reduce((a, q) => (dist(pts[i], q) < dist(pts[i], a) ? q : a));
@@ -413,16 +418,16 @@ const StratPos = (() => {
       }
       if (fl !== flags) { flags.length = 0; flags.push(...fl); }
       const group = flags.length >= GROUP_MIN;
-      out.push({ cp, t, pids, pts, expected, type: best.ti + 1, flags: group ? [] : flags, groupFlags: group ? flags : [], anchors: anc });
+      out.push({ cp, t: onlyDeaths ? ts + 1 : t, pids, pts, expected, type: best.ti + 1, flags: group ? [] : flags, groupFlags: group ? flags : [], anchors: anc });
     }
     return out;
   }
 
   // チェックポイント cp の型に t 時点の立ち位置を重ね、各人を担当位置に割り当てる（stratpos.py の _match）
-  function match(cp, run, t, pts, pids) {
+  function match(cp, run, t, pts, pids, sigT = t) {
     const anc = anchors(run, t);
     const roles = pids.map((p) => roleType(run.players.get(p).subType));
-    const own = pids.map((p) => debuffsAt(run, p, t));
+    const own = pids.map((p) => debuffsAt(run, p, sigT));  // デバフはギミックの時刻で見る
     let best = null;
     cp.templates.forEach((tp, ti) => {
       const slots = tp.slots;
@@ -731,5 +736,52 @@ const StratPos = (() => {
     return out;
   }
 
-  return { makeRun, checkRun, expectedAt, fofCheck, apocCheck, towerCheck, deathNear, ROLE_NAMES };
+  // ---------------------------------------------------------------- ギミック別：頭割りの人数不足（stratpos.py の stack_check）
+  const STACK_HITS = new Map([[40271, 1002461]]), STACK_SIZE = 4, STACK_FAR = 6.0, STACK_GROUP = 6.0, STACK_NAME = "ダークウォタガ（頭割り）";
+
+  function stackCheck(events, run) {
+    const out = [];
+    for (const o of run.occ) {
+      if (!STACK_HITS.has(o.a)) continue;
+      const t = o.t, debuff = STACK_HITS.get(o.a);
+      const dmg = events.filter((e) => e.type === "damage" && e.abilityGameID === o.a && t <= e.timestamp && e.timestamp <= t + 1500 && run.players.has(e.targetID));
+      if (!dmg.some((e) => e.overkill)) continue;  // 頭割りで誰かが倒れたときだけ見る
+      const hit = new Set(dmg.map((e) => e.targetID));
+      const { pts, pids } = snapshot(run, t - 300);
+      const pos = new Map(pids.map((p, i) => [p, pts[i]]));
+      const holders = [...new Set(events.filter((e) => e.type === "removedebuff" && e.abilityGameID === debuff && Math.abs(e.timestamp - t) <= 1500 && run.players.has(e.targetID)).map((e) => e.targetID))]
+        .sort((a, b) => a - b).filter((h) => pos.has(h));
+      if (!holders.length) continue;
+      const near = new Map([...hit].filter((p) => pos.has(p)).map((p) => [p, holders.reduce((a, h) => (dist(pos.get(p), pos.get(h)) < dist(pos.get(p), pos.get(a)) ? h : a))]));
+      const flags = [], exp = new Map(pids.map((p) => [p, [pos.get(p)[0], pos.get(p)[1], 0.8]]));
+      for (const h of holders) {
+        const n = [...near.values()].filter((x) => x === h).length;
+        if (n >= STACK_SIZE) continue;
+        const others = pids.filter((p) => !hit.has(p));
+        if (!others.length) continue;
+        const cen = [others.reduce((s, p) => s + pos.get(p)[0], 0) / others.length, others.reduce((s, p) => s + pos.get(p)[1], 0) / others.length];
+        const spread = Math.max(...others.map((p) => dist(pos.get(p), cen)));
+        const dh = dist(pos.get(h), cen);
+        if (dh > STACK_FAR && spread <= STACK_GROUP) {
+          exp.set(h, [cen[0], cen[1], 3.0]);
+          flags.push({ pid: h, kind: "stack", dev: dh, msg: `頭割りの対象なのに、組（${others.length}人）から${dh.toFixed(1)}ヤルム離れていた（頭割りに入ったのは${n}人）` });
+        } else {
+          for (const p of others) {
+            const d = dist(pos.get(p), pos.get(h));
+            if (d > STACK_FAR) {
+              exp.set(p, [pos.get(h)[0], pos.get(h)[1], 3.0]);
+              flags.push({ pid: p, kind: "stack", dev: d, msg: `頭割りに入っていなかった（対象から${d.toFixed(1)}ヤルム。頭割りに入ったのは${n}人）` });
+            }
+          }
+        }
+      }
+      if (flags.length) out.push({ cp: { name: STACK_NAME, occurrence: o.k, ability: null }, t, pids, pts, expected: pids.map((p) => exp.get(p)),
+        type: "頭割り", flags, groupFlags: [], anchors: {}, mechLabel: `${STACK_NAME}（${o.k}回目・人数不足）` });
+    }
+    return out;
+  }
+  // 専用の判定（頭割り）が出た瞬間の、テンプレートとの比較を除く
+  const dropOverlaps = (checks, special) => checks.filter((r) => !special.some((s) => Math.abs(r.t - s.t) <= SAME_MOMENT_MS));
+
+  return { makeRun, checkRun, expectedAt, fofCheck, apocCheck, towerCheck, stackCheck, dropOverlaps, deathNear, ROLE_NAMES };
 })();
