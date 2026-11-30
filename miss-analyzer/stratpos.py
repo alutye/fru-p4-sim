@@ -203,6 +203,19 @@ class Run:
             if i and t - tr[i - 1][0] <= ANCHOR_AGE_MS:
                 yield str(gid), tr[i - 1][1:]
 
+    def snapshot_near(self, t):
+        """t の瞬間の立ち位置（一番近い記録。t より前に倒れた人は除く）"""
+        pts, pids = [], []
+        for pid in self.players:
+            if pid in self.deaths and self.deaths[pid] < t:
+                continue
+            tr = self.tracks.get(pid)
+            p = pos_near(tr, t) if tr else None
+            if p:
+                pts.append(p)
+                pids.append(pid)
+        return pts, pids
+
     def anchors(self, t):
         """t 時点のギミックのオブジェクト（基準点） {種類(gameID の文字列): [(x, y)]}"""
         out = defaultdict(list)
@@ -240,6 +253,24 @@ def pos_at(track, t):
             w = (t - a[0]) / (b[0] - a[0])
             return (a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w)
     return (a[1], a[2])
+
+
+NEAR_BEFORE_MS = 1000      # pos_near：この時間前から
+NEAR_AFTER_MS = 300        #   この時間後までの記録のうち、一番近いものを使う
+
+
+def pos_near(track, t):
+    """t に一番近い座標の記録（t の NEAR_BEFORE_MS 前〜 NEAR_AFTER_MS 後）。
+    座標はイベントがあったときしか記録されないので、直前の記録が古いときは直後の記録のほうが実際に近い"""
+    best = None
+    for ts, x, y in track:
+        if ts < t - NEAR_BEFORE_MS:
+            continue
+        if ts > t + NEAR_AFTER_MS:
+            break
+        if best is None or abs(ts - t) < abs(best[0] - t):
+            best = (ts, x, y)
+    return best[1:] if best else pos_at(track, t)
 
 
 # ---------------------------------------------------------------- 割り当て（ハンガリー法）
@@ -541,7 +572,8 @@ def check_run(templates, run, only_deaths=False):
             # 倒れた人も含めるため直前の座標で見る。前後 OVERKILL_NEAR_MS に致命打があれば、その瞬間の立ち位置で比べる
             ok = [k for k in run.overkills if abs(k - t) <= OVERKILL_NEAR_MS]
             ts = (min(ok) if ok else t) - 1
-        pts, pids = run.snapshot(ts)
+        # 死亡が発生したギミックは、その瞬間に一番近い座標の記録で見る（直前の記録が古いことがあるため）
+        pts, pids = run.snapshot_near(ts + 1) if only_deaths else run.snapshot(ts)
         if len(pts) < 6:
             continue
         seen.append(t)
@@ -1156,7 +1188,7 @@ def stack_check(events, run):
         hit = {e["targetID"] for e in dmg}
         holders = sorted({e["targetID"] for e in events if e.get("type") == "removedebuff" and e.get("abilityGameID") == debuff
                           and abs(e["timestamp"] - t) <= 1500 and e.get("targetID") in run.players})
-        pts, pids = run.snapshot(t - 300)
+        pts, pids = run.snapshot_near(t)   # 頭割りの瞬間に一番近い座標の記録
         pos = dict(zip(pids, pts))
         holders = [h for h in holders if h in pos]
         if not holders:
@@ -1195,3 +1227,61 @@ def drop_overlaps(checks, special):
     """専用の判定（頭割り）が出た瞬間の、テンプレートとの比較を除く"""
     ts = [r["t"] for r in special]
     return [r for r in checks if not any(abs(r["t"] - s) <= SAME_MOMENT_MS for s in ts)]
+
+
+# ---------------------------------------------------------------- デバフの一覧（P3・P4）
+# ギミックの開始から一定時間内に付いたギミックのデバフ（SIG_DEBUFFS）を、人ごとにまとめる
+# 開始：[名前, 開始の技（詠唱の完了）または "apoc"（水が6人に同時に付いた時刻）, 前の余裕, 後ろの長さ]
+MECH_LIST = [("時間圧縮", {40266}, 1000, 3000), ("アポカリプス", "apoc", 1000, 3000),
+             ("光と闇の竜詩", {40239, 40301}, 1000, 15000), ("時間結晶", {40240, 40298}, 1000, 3000)]
+MECH_HIDE = {1002458, 1002459}     # 名前の無いデバフ（Unknown_99A・99B）は出さない
+SIGN_WINDOW_MS = 15000             # 開始からこの時間以内にプレイヤーに付いた目印（攻撃1 など）を出す
+SIGN_BEFORE_MS = 10000             # 開始の前のこの時間に同じ目印が記録されていたら、前のギミックの残りとして出さない
+                                   # （目印は一部の種類のイベントにしか記録されないので、一度でもあれば残りとみなす）
+# 目印の番号（イベントの sourceMarker / targetMarker）。ゲームの目印の並び順と思われる
+SIGN_NAMES = {1: "攻撃1", 2: "攻撃2", 3: "攻撃3", 4: "攻撃4", 5: "攻撃5", 6: "拘束1", 7: "拘束2", 8: "拘束3",
+              9: "禁止1", 10: "禁止2", 11: "四角", 12: "丸", 13: "バツ", 14: "三角", 15: "攻撃6", 16: "攻撃7", 17: "攻撃8"}
+
+
+def mech_debuffs(events, run):
+    """[{"name", "t", "rows": {pid: [(時刻, デバフの gameID, 秒 or None)]}, "signs": {pid: 目印の番号}}]"""
+    out = []
+    for name, start, pre, post in MECH_LIST:
+        if start == "apoc":
+            apps = [e for e in events if e.get("type") == "applydebuff" and e.get("abilityGameID") == APOC_WATER_ID
+                    and e.get("targetID") in run.players and e.get("duration")]
+            t0 = None
+            for i, e in enumerate(apps):
+                if sum(1 for x in apps[i:] if x["timestamp"] - e["timestamp"] <= APOC_BATCH_MS) == 6:
+                    t0 = e["timestamp"]
+                    break
+        else:
+            t0 = next((e["timestamp"] for e in events if e.get("type") == "cast"
+                       and e.get("abilityGameID") in start), None)   # 詠唱の完了（デバフはその直後に付く）
+        if t0 is None:
+            continue
+        rows = defaultdict(list)
+        signs, before = {}, defaultdict(set)
+        for e in events:
+            if t0 - SIGN_BEFORE_MS <= e["timestamp"] < t0:   # 開始の前から付いていた目印（前のギミックの残り）
+                for side in ("source", "target"):
+                    m, pid = e.get(side + "Marker"), e.get(side + "ID")
+                    if m and pid in run.players:
+                        before[pid].add(m)
+            if t0 <= e["timestamp"] <= t0 + SIGN_WINDOW_MS:
+                for side in ("source", "target"):
+                    m, pid = e.get(side + "Marker"), e.get(side + "ID")
+                    if m and pid in run.players and pid not in signs:
+                        signs[pid] = m
+            if not (t0 - pre <= e["timestamp"] <= t0 + post):
+                continue
+            if e.get("type") == "applydebuff" and e.get("abilityGameID") in SIG_DEBUFFS - MECH_HIDE \
+                    and e.get("targetID") in run.players:
+                dur = e.get("duration")
+                rows[e["targetID"]].append((e["timestamp"], e["abilityGameID"], round(dur / 1000) if dur else None))
+        if rows:
+            # 付いた順（同じ秒に付いたものは、秒数の短い順）
+            key = lambda x: (x[0] // 1000, x[2] or 0, str(x[1]))
+            signs = {p: m for p, m in signs.items() if m not in before[p]}
+            out.append({"name": name, "t": t0, "rows": {p: sorted(v, key=key) for p, v in rows.items()}, "signs": signs})
+    return out

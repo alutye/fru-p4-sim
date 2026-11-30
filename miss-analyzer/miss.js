@@ -17,6 +17,7 @@ const WIPE_TAIL_MS = 5000;     // 全滅プルの終了5秒以内の死亡は「
 const MASS_DEATH_MS = 2000;    // 同じ攻撃でこの時間内に
 const MASS_DEATH_MIN = 2;      // この人数以上死んだら「巻き込み死」
 const POS_TRAIL_MS = 3000;     // 立ち位置図の軌跡の長さ
+const POS_AFTER_MS = 300;      // 立ち位置図は、その瞬間の直後のこの時間までの記録も見て、一番近い記録を使う
 const MAP_NPC_NAMES = new Set(["氷面鏡", "Frozen Mirror", "楽しみの砂時計", "Sorrow's Hourglass"]);
 const HELPER_GAME_ID = 2000000;  // これ以上の gameID は見えない補助オブジェクト
 const BAIT_ANGLE_TOL = 15;     // 度
@@ -407,7 +408,38 @@ async function checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps = [])
   const groups = checks.filter((r) => r.groupFlags.length).map((r) => ({ time: r.time, phase: phaseAt(f, r.t), mech: r.mech,
     n: r.groupFlags.length, role: r.groupFlags.filter((x) => x.kind === "role").length,
     debuff: r.groupFlags.filter((x) => x.kind === "debuff").length }));
-  return { checked: checks.length, rows, groups, snaps: checks.filter((r) => r.flags.length).slice(0, STRAT_MAP_MAX) };
+  return { checked: checks.length, rows, groups, snaps: checks.filter((r) => r.flags.length).slice(0, STRAT_MAP_MAX),
+    mechs: mechTable(events, run, abil, f) };
+}
+
+// 時間圧縮・アポカリプス・竜詩・時間結晶で、誰にどのデバフが付いたか（fru_miss.py の mech_table）
+const ROLE8_ORDER = ["MT", "ST", "H1", "H2", "D1", "D2", "D3", "D4"];
+function mechLabel(abil, key, sec) {
+  const name = (abil.get(key) || String(key)).replace("ディレイスペル：", "");
+  return sec ? `${name}（${sec}秒）` : name;
+}
+function mechTable(events, run, abil, f) {
+  const P = new Map([...run.players].filter(([p]) => (run.tracks.get(p) || []).length));
+  const roles = StratPos.openingRoles(run, P) || new Map();
+  const ord = (r) => (ROLE8_ORDER.includes(r) ? ROLE8_ORDER.indexOf(r) : 99);
+  return StratPos.mechDebuffs(events, run).map((m) => ({
+    name: m.name, time: mmss(m.t - f.startTime),
+    rows: [...new Set([...m.rows.keys(), ...[...P.keys()].filter((p) => !run.deaths.has(p) || run.deaths.get(p) > m.t)])]
+      .map((pid) => { const v = [...new Set((m.rows.get(pid) || []).map(([, k, s]) => mechLabel(abil, k, s)))]; const sg = m.signs.get(pid); return { pid, role: roles.get(pid) || "", items: v.length ? v : ["なし"], sign: sg ? (StratPos.SIGN_NAMES[sg] || String(sg)) : "" }; })
+      .sort((a, b) => ord(a.role) - ord(b.role) || a.pid - b.pid),
+  }));
+}
+function renderMechs(mechs, players) {
+  const h = [`<h4>デバフ・目印</h4><p class="sub">各ギミックの開始時に付いたデバフ（秒数）と、開始から15秒以内に付いた目印（攻撃1 など）。ロールは P1 開幕の散開から決めたもの。</p>`];
+  for (const m of mechs) {
+    h.push(`<p class="sub"><b>${esc(m.name)}（${m.time}）</b></p><div class="scroll"><table><thead><tr><th>ロール</th><th>プレイヤー</th><th>目印</th><th>デバフ</th></tr></thead><tbody>`);
+    for (const r of m.rows) {
+      const a = players.get(r.pid);
+      h.push(`<tr><td>${esc(r.role)}</td><td>${esc(a.name)}（${esc(job(a.subType))}）</td><td>${esc(r.sign)}</td><td>${esc(r.items.join("、"))}</td></tr>`);
+    }
+    h.push("</tbody></table></div>");
+  }
+  return h.join("");
 }
 
 async function fetchEvents(code, fight, dataType) {
@@ -424,7 +456,7 @@ async function fetchEvents(code, fight, dataType) {
 
 // 座標のキー：プレイヤーは actorID、敵は "actorID:instance"（鏡などは同じIDに複数個体がいる）
 async function fetchPositions(code, fight, tEnd, players) {
-  const d = await gql(POS_Q, { code, f: [fight.id], s: tEnd - POS_TRAIL_MS, e: tEnd + 1 });
+  const d = await gql(POS_Q, { code, f: [fight.id], s: tEnd - POS_TRAIL_MS, e: tEnd + POS_AFTER_MS + 1 });
   const key = (e, side) => {
     const id = e[side + "ID"];
     return players.has(id) ? String(id) : `${id}:${e[side + "Instance"] || 1}`;
@@ -445,7 +477,13 @@ async function fetchPositions(code, fight, tEnd, players) {
       }
     }
   }
-  for (const v of pos.values()) v.sort((a, b) => a[0] - b[0]);
+  // 座標はイベントがあったときしか記録されないので、直前の記録が古ければ直後の記録を最後に足す（図はリストの最後の座標を使う）
+  for (const [k, v] of [...pos]) {
+    v.sort((a, b) => a[0] - b[0]);
+    const pre = v.filter((s) => s[0] <= tEnd), post = v.filter((s) => s[0] > tEnd);
+    if (post.length && (!pre.length || tEnd - pre[pre.length - 1][0] > post[0][0] - tEnd)) pre.push(post[0]);
+    if (pre.length) pos.set(k, pre); else pos.delete(k);
+  }
   return { pos, attacked };
 }
 
@@ -869,6 +907,7 @@ function render({ rep, players, pulls }, code) {
     }
     if (!p.deaths.length && !p.debuffs.length) h.push(`<p class="sub">死亡・ミスデバフなし</p>`);
     if (p.dps) h.push(renderDps(p.dps));
+    if (p.strat && p.strat.mechs && p.strat.mechs.length) h.push(renderMechs(p.strat.mechs, players));
     if (p.strat) h.push(renderStrat(p.strat, players));
     h.push("</details>");
   }

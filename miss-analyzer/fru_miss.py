@@ -65,6 +65,7 @@ MASS_DEATH_MS = 2000
 MASS_DEATH_MIN = 2
 # 立ち位置図：致命打の何ミリ秒前からの移動を軌跡として描くか
 POS_TRAIL_MS = 3000
+POS_AFTER_MS = 300    # 立ち位置図は、その瞬間の直後のこの時間までの記録も見て、一番近い記録を使う
 # 立ち位置図に描く敵：ボス（プレイヤーの攻撃を一番受けている敵）と、名前がこれに当たるもの
 MAP_NPC_NAMES = {"氷面鏡", "Frozen Mirror", "楽しみの砂時計", "Sorrow's Hourglass"}
 # gameID がこれ以上の NPC はギミック用の見えない補助オブジェクト
@@ -180,7 +181,7 @@ def fetch_positions(api, code, fight, t_end, players):
     キーはプレイヤーなら actorID、敵なら (actorID, instance)。
     鏡などは同じ actorID に複数の個体（instance）がいるので分けて扱う。"""
     d = api.gql(POS_Q, {"code": code, "f": [fight["id"]],
-                        "s": t_end - POS_TRAIL_MS, "e": t_end + 1})
+                        "s": t_end - POS_TRAIL_MS, "e": t_end + POS_AFTER_MS + 1})
     def key(e, side):
         aid = e.get(side + "ID")
         return aid if aid in players else (aid, e.get(side + "Instance") or 1)
@@ -194,8 +195,18 @@ def fetch_positions(api, code, fight, t_end, players):
             r, aid = e.get(side + "Resources"), e.get(side + "ID")
             if r and "x" in r and aid is not None and aid >= 0:
                 pos[key(e, side)].append((e["timestamp"], r["x"] / 100, r["y"] / 100))
-    for v in pos.values():
+    # 座標はイベントがあったときしか記録されないので、直前の記録が古ければ直後の記録を最後に足す
+    # （図はリストの最後の座標を使う）
+    for k, v in list(pos.items()):
         v.sort()
+        pre = [s for s in v if s[0] <= t_end]
+        post = [s for s in v if s[0] > t_end]
+        if post and (not pre or t_end - pre[-1][0] > post[0][0] - t_end):
+            pre.append(post[0])
+        if pre:
+            pos[k] = pre
+        else:
+            del pos[k]
     return pos, attacked
 
 
@@ -360,7 +371,46 @@ def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
                "role": sum(f["kind"] == "role" for f in r["group_flags"]),
                "debuff": sum(f["kind"] == "debuff" for f in r["group_flags"])} for r in checks if r["group_flags"]]
     return {"checked": len(checks), "rows": rows, "groups": groups,
-            "snaps": [r for r in checks if r["flags"]][:STRAT_MAP_MAX]}
+            "snaps": [r for r in checks if r["flags"]][:STRAT_MAP_MAX],
+            "mechs": mech_table(events, run, abil, fight)}
+
+
+ROLE8_ORDER = ["MT", "ST", "H1", "H2", "D1", "D2", "D3", "D4"]
+
+
+def mech_label(abil, key, sec):
+    """デバフの表示名（「ディレイスペル：」は省き、秒数を付ける）"""
+    name = abil.get(key, str(key)).replace("ディレイスペル：", "")
+    return f"{name}（{sec}秒）" if sec else name
+
+
+def mech_table(events, run, abil, fight):
+    """時間圧縮・アポカリプス・竜詩・時間結晶で、誰にどのデバフが付いたか"""
+    roles = stratpos.opening_roles(run, {p: a for p, a in run.players.items() if run.tracks.get(p)}) or {}
+    out = []
+    for m in stratpos.mech_debuffs(events, run):
+        alive = [p for p in run.players if run.tracks.get(p) and run.deaths.get(p, math.inf) > m["t"]]
+        rows = [{"pid": p, "role": roles.get(p, ""),
+                 "items": list(dict.fromkeys(mech_label(abil, k, s) for _, k, s in m["rows"].get(p, []))) or ["なし"],
+                 "sign": stratpos.SIGN_NAMES.get(m["signs"].get(p), str(m["signs"].get(p))) if m["signs"].get(p) else ""}
+                for p in dict.fromkeys(list(m["rows"]) + alive)]
+        rows.sort(key=lambda r: (ROLE8_ORDER.index(r["role"]) if r["role"] in ROLE8_ORDER else 99, r["pid"]))
+        out.append({"name": m["name"], "time": mmss(m["t"] - fight["startTime"]), "rows": rows})
+    return out
+
+
+def render_mechs(mechs, players):
+    h = ["<h3 class='st'>デバフ・目印</h3><div class='sub'>各ギミックの開始時に付いたデバフ（秒数）と、開始から15秒以内に付いた目印（攻撃1 など）。"
+         "ロールは P1 開幕の散開から決めたもの。</div>"]
+    for m in mechs:
+        h.append(f"<h4>{esc(m['name'])}（{m['time']}）</h4><table><tr><th>ロール</th><th>プレイヤー</th><th>目印</th><th>デバフ</th></tr>")
+        for r in m["rows"]:
+            a = players[r["pid"]]
+            h.append(f"<tr><td>{esc(r['role'])}</td><td>{esc(a['name'])}（{esc(JOBS.get(a['subType'], a['subType']))}）</td>"
+                     f"<td>{esc(r['sign'])}</td>"
+                     f"<td>{esc('、'.join(r['items']))}</td></tr>")
+        h.append("</table>")
+    return "".join(h)
 
 
 def fetch_events(api, code, fight, data_type):
@@ -834,6 +884,8 @@ def render(rep, code, players, pulls):
             h.append("<div class='sub'>死亡・ミスデバフなし</div>")
         if p.get("dps"):
             h.append(render_dps(p["dps"]))
+        if st and st.get("mechs"):
+            h.append(render_mechs(st["mechs"], players))
         if st:
             h.append(render_strat(st, players))
         h.append("</details>")

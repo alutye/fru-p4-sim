@@ -131,6 +131,28 @@ const StratPos = (() => {
     return [a[1], a[2]];
   }
 
+  // t に一番近い座標の記録（t の NEAR_BEFORE_MS 前〜 NEAR_AFTER_MS 後）（stratpos.py の pos_near）
+  const NEAR_BEFORE_MS = 1000, NEAR_AFTER_MS = 300;
+  function posNear(tr, t) {
+    let best = null;
+    for (const s of tr) {
+      if (s[0] < t - NEAR_BEFORE_MS) continue;
+      if (s[0] > t + NEAR_AFTER_MS) break;
+      if (!best || Math.abs(s[0] - t) < Math.abs(best[0] - t)) best = s;
+    }
+    return best ? [best[1], best[2]] : posAt(tr, t);
+  }
+  function snapshotNear(run, t) {
+    const pts = [], pids = [];
+    for (const pid of run.players.keys()) {
+      if (run.deaths.has(pid) && run.deaths.get(pid) < t) continue;
+      const tr = run.tracks.get(pid);
+      const p = tr ? posNear(tr, t) : null;
+      if (p) { pts.push(p); pids.push(pid); }
+    }
+    return { pts, pids };
+  }
+
   function snapshot(run, t) {
     const pts = [], pids = [];
     for (const pid of run.players.keys()) {
@@ -376,7 +398,7 @@ const StratPos = (() => {
       // 倒れた人も含めるため直前の座標で見る。前後 OVERKILL_NEAR_MS に致命打があれば、その瞬間の立ち位置で比べる
       const ok = onlyDeaths ? run.overkills.filter((k) => Math.abs(k - t) <= OVERKILL_NEAR_MS) : [];
       const ts = onlyDeaths ? (ok.length ? Math.min(...ok) : t) - 1 : t;
-      const { pts, pids } = snapshot(run, ts);
+      const { pts, pids } = onlyDeaths ? snapshotNear(run, ts + 1) : snapshot(run, ts);  // 死亡時は一番近い記録
       if (pts.length < 6) continue;
       seen.push(t);
       const anc = anchors(run, ts);
@@ -747,7 +769,7 @@ const StratPos = (() => {
       const dmg = events.filter((e) => e.type === "damage" && e.abilityGameID === o.a && t <= e.timestamp && e.timestamp <= t + 1500 && run.players.has(e.targetID));
       if (!dmg.some((e) => e.overkill)) continue;  // 頭割りで誰かが倒れたときだけ見る
       const hit = new Set(dmg.map((e) => e.targetID));
-      const { pts, pids } = snapshot(run, t - 300);
+      const { pts, pids } = snapshotNear(run, t);  // 頭割りの瞬間に一番近い座標の記録
       const pos = new Map(pids.map((p, i) => [p, pts[i]]));
       const holders = [...new Set(events.filter((e) => e.type === "removedebuff" && e.abilityGameID === debuff && Math.abs(e.timestamp - t) <= 1500 && run.players.has(e.targetID)).map((e) => e.targetID))]
         .sort((a, b) => a - b).filter((h) => pos.has(h));
@@ -783,5 +805,58 @@ const StratPos = (() => {
   // 専用の判定（頭割り）が出た瞬間の、テンプレートとの比較を除く
   const dropOverlaps = (checks, special) => checks.filter((r) => !special.some((s) => Math.abs(r.t - s.t) <= SAME_MOMENT_MS));
 
-  return { makeRun, checkRun, expectedAt, fofCheck, apocCheck, towerCheck, stackCheck, dropOverlaps, deathNear, ROLE_NAMES };
+  // ---------------------------------------------------------------- デバフの一覧（stratpos.py の mech_debuffs）
+  const MECH_LIST = [["時間圧縮", new Set([40266]), 1000, 3000], ["アポカリプス", "apoc", 1000, 3000],
+    ["光と闇の竜詩", new Set([40239, 40301]), 1000, 15000], ["時間結晶", new Set([40240, 40298]), 1000, 3000]];
+  const MECH_HIDE = new Set([1002458, 1002459]);
+  const SIGN_WINDOW_MS = 15000, SIGN_BEFORE_MS = 10000;  // 開始から15秒以内に付いた目印。開始の前10秒に同じ目印があれば前のギミックの残り
+  const SIGN_NAMES = { 1: "攻撃1", 2: "攻撃2", 3: "攻撃3", 4: "攻撃4", 5: "攻撃5", 6: "拘束1", 7: "拘束2", 8: "拘束3",
+    9: "禁止1", 10: "禁止2", 11: "四角", 12: "丸", 13: "バツ", 14: "三角", 15: "攻撃6", 16: "攻撃7", 17: "攻撃8" };
+  function mechDebuffs(events, run) {
+    const out = [];
+    for (const [name, start, pre, post] of MECH_LIST) {
+      let t0 = null;
+      if (start === "apoc") {
+        const apps = events.filter((e) => e.type === "applydebuff" && e.abilityGameID === APOC_WATER_ID && run.players.has(e.targetID) && e.duration);
+        for (let i = 0; i < apps.length; i++) {
+          if (apps.slice(i).filter((x) => x.timestamp - apps[i].timestamp <= APOC_BATCH_MS).length === 6) { t0 = apps[i].timestamp; break; }
+        }
+      } else {
+        const e = events.find((x) => x.type === "cast" && start.has(x.abilityGameID));
+        t0 = e ? e.timestamp : null;
+      }
+      if (t0 == null) continue;
+      const rows = new Map(), signs = new Map(), before = new Map();
+      const add = (p, v) => { if (!rows.has(p)) rows.set(p, []); rows.get(p).push(v); };
+      for (const e of events) {
+        if (t0 - SIGN_BEFORE_MS <= e.timestamp && e.timestamp < t0) {
+          for (const side of ["source", "target"]) {
+            const m = e[side + "Marker"], pid = e[side + "ID"];
+            if (m && run.players.has(pid)) { if (!before.has(pid)) before.set(pid, new Set()); before.get(pid).add(m); }
+          }
+        }
+        if (t0 <= e.timestamp && e.timestamp <= t0 + SIGN_WINDOW_MS) {
+          for (const side of ["source", "target"]) {
+            const m = e[side + "Marker"], pid = e[side + "ID"];
+            if (m && run.players.has(pid) && !signs.has(pid)) signs.set(pid, m);
+          }
+        }
+        if (!(t0 - pre <= e.timestamp && e.timestamp <= t0 + post)) continue;
+        if (e.type === "applydebuff" && SIG_DEBUFFS.has(e.abilityGameID) && !MECH_HIDE.has(e.abilityGameID) && run.players.has(e.targetID)) {
+          add(e.targetID, [e.timestamp, e.abilityGameID, e.duration ? pyRound(e.duration / 1000) : null]);
+        }
+      }
+      if (rows.size) {
+        // 付いた順（同じ秒に付いたものは、秒数の短い順）
+        const cmp = (a, b) => Math.floor(a[0] / 1000) - Math.floor(b[0] / 1000) || (a[2] || 0) - (b[2] || 0) ||
+          (String(a[1]) < String(b[1]) ? -1 : String(a[1]) > String(b[1]) ? 1 : 0);
+        for (const v of rows.values()) v.sort(cmp);
+        for (const [p, m] of [...signs]) if (before.has(p) && before.get(p).has(m)) signs.delete(p);
+        out.push({ name, t: t0, rows, signs });
+      }
+    }
+    return out;
+  }
+
+  return { makeRun, checkRun, expectedAt, fofCheck, apocCheck, towerCheck, stackCheck, dropOverlaps, mechDebuffs, openingRoles, deathNear, ROLE_NAMES, SIGN_NAMES };
 })();
