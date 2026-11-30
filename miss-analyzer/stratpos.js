@@ -131,6 +131,28 @@ const StratPos = (() => {
     return [a[1], a[2]];
   }
 
+  // t に一番近い座標の記録（t の NEAR_BEFORE_MS 前〜 NEAR_AFTER_MS 後）（stratpos.py の pos_near）
+  const NEAR_BEFORE_MS = 1000, NEAR_AFTER_MS = 300;
+  function posNear(tr, t) {
+    let best = null;
+    for (const s of tr) {
+      if (s[0] < t - NEAR_BEFORE_MS) continue;
+      if (s[0] > t + NEAR_AFTER_MS) break;
+      if (!best || Math.abs(s[0] - t) < Math.abs(best[0] - t)) best = s;
+    }
+    return best ? [best[1], best[2]] : posAt(tr, t);
+  }
+  function snapshotNear(run, t) {
+    const pts = [], pids = [];
+    for (const pid of run.players.keys()) {
+      if (run.deaths.has(pid) && run.deaths.get(pid) < t) continue;
+      const tr = run.tracks.get(pid);
+      const p = tr ? posNear(tr, t) : null;
+      if (p) { pts.push(p); pids.push(pid); }
+    }
+    return { pts, pids };
+  }
+
   function snapshot(run, t) {
     const pts = [], pids = [];
     for (const pid of run.players.keys()) {
@@ -376,7 +398,7 @@ const StratPos = (() => {
       // 倒れた人も含めるため直前の座標で見る。前後 OVERKILL_NEAR_MS に致命打があれば、その瞬間の立ち位置で比べる
       const ok = onlyDeaths ? run.overkills.filter((k) => Math.abs(k - t) <= OVERKILL_NEAR_MS) : [];
       const ts = onlyDeaths ? (ok.length ? Math.min(...ok) : t) - 1 : t;
-      const { pts, pids } = snapshot(run, ts);
+      const { pts, pids } = onlyDeaths ? snapshotNear(run, ts + 1) : snapshot(run, ts);  // 死亡時は一番近い記録
       if (pts.length < 6) continue;
       seen.push(t);
       const anc = anchors(run, ts);
@@ -747,7 +769,7 @@ const StratPos = (() => {
       const dmg = events.filter((e) => e.type === "damage" && e.abilityGameID === o.a && t <= e.timestamp && e.timestamp <= t + 1500 && run.players.has(e.targetID));
       if (!dmg.some((e) => e.overkill)) continue;  // 頭割りで誰かが倒れたときだけ見る
       const hit = new Set(dmg.map((e) => e.targetID));
-      const { pts, pids } = snapshot(run, t - 300);
+      const { pts, pids } = snapshotNear(run, t);  // 頭割りの瞬間に一番近い座標の記録
       const pos = new Map(pids.map((p, i) => [p, pts[i]]));
       const holders = [...new Set(events.filter((e) => e.type === "removedebuff" && e.abilityGameID === debuff && Math.abs(e.timestamp - t) <= 1500 && run.players.has(e.targetID)).map((e) => e.targetID))]
         .sort((a, b) => a - b).filter((h) => pos.has(h));

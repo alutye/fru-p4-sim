@@ -17,6 +17,7 @@ const WIPE_TAIL_MS = 5000;     // 全滅プルの終了5秒以内の死亡は「
 const MASS_DEATH_MS = 2000;    // 同じ攻撃でこの時間内に
 const MASS_DEATH_MIN = 2;      // この人数以上死んだら「巻き込み死」
 const POS_TRAIL_MS = 3000;     // 立ち位置図の軌跡の長さ
+const POS_AFTER_MS = 300;      // 立ち位置図は、その瞬間の直後のこの時間までの記録も見て、一番近い記録を使う
 const MAP_NPC_NAMES = new Set(["氷面鏡", "Frozen Mirror", "楽しみの砂時計", "Sorrow's Hourglass"]);
 const HELPER_GAME_ID = 2000000;  // これ以上の gameID は見えない補助オブジェクト
 const BAIT_ANGLE_TOL = 15;     // 度
@@ -424,7 +425,7 @@ async function fetchEvents(code, fight, dataType) {
 
 // 座標のキー：プレイヤーは actorID、敵は "actorID:instance"（鏡などは同じIDに複数個体がいる）
 async function fetchPositions(code, fight, tEnd, players) {
-  const d = await gql(POS_Q, { code, f: [fight.id], s: tEnd - POS_TRAIL_MS, e: tEnd + 1 });
+  const d = await gql(POS_Q, { code, f: [fight.id], s: tEnd - POS_TRAIL_MS, e: tEnd + POS_AFTER_MS + 1 });
   const key = (e, side) => {
     const id = e[side + "ID"];
     return players.has(id) ? String(id) : `${id}:${e[side + "Instance"] || 1}`;
@@ -445,7 +446,13 @@ async function fetchPositions(code, fight, tEnd, players) {
       }
     }
   }
-  for (const v of pos.values()) v.sort((a, b) => a[0] - b[0]);
+  // 座標はイベントがあったときしか記録されないので、直前の記録が古ければ直後の記録を最後に足す（図はリストの最後の座標を使う）
+  for (const [k, v] of [...pos]) {
+    v.sort((a, b) => a[0] - b[0]);
+    const pre = v.filter((s) => s[0] <= tEnd), post = v.filter((s) => s[0] > tEnd);
+    if (post.length && (!pre.length || tEnd - pre[pre.length - 1][0] > post[0][0] - tEnd)) pre.push(post[0]);
+    if (pre.length) pos.set(k, pre); else pos.delete(k);
+  }
   return { pos, attacked };
 }
 

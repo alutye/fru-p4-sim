@@ -65,6 +65,7 @@ MASS_DEATH_MS = 2000
 MASS_DEATH_MIN = 2
 # 立ち位置図：致命打の何ミリ秒前からの移動を軌跡として描くか
 POS_TRAIL_MS = 3000
+POS_AFTER_MS = 300    # 立ち位置図は、その瞬間の直後のこの時間までの記録も見て、一番近い記録を使う
 # 立ち位置図に描く敵：ボス（プレイヤーの攻撃を一番受けている敵）と、名前がこれに当たるもの
 MAP_NPC_NAMES = {"氷面鏡", "Frozen Mirror", "楽しみの砂時計", "Sorrow's Hourglass"}
 # gameID がこれ以上の NPC はギミック用の見えない補助オブジェクト
@@ -180,7 +181,7 @@ def fetch_positions(api, code, fight, t_end, players):
     キーはプレイヤーなら actorID、敵なら (actorID, instance)。
     鏡などは同じ actorID に複数の個体（instance）がいるので分けて扱う。"""
     d = api.gql(POS_Q, {"code": code, "f": [fight["id"]],
-                        "s": t_end - POS_TRAIL_MS, "e": t_end + 1})
+                        "s": t_end - POS_TRAIL_MS, "e": t_end + POS_AFTER_MS + 1})
     def key(e, side):
         aid = e.get(side + "ID")
         return aid if aid in players else (aid, e.get(side + "Instance") or 1)
@@ -194,8 +195,18 @@ def fetch_positions(api, code, fight, t_end, players):
             r, aid = e.get(side + "Resources"), e.get(side + "ID")
             if r and "x" in r and aid is not None and aid >= 0:
                 pos[key(e, side)].append((e["timestamp"], r["x"] / 100, r["y"] / 100))
-    for v in pos.values():
+    # 座標はイベントがあったときしか記録されないので、直前の記録が古ければ直後の記録を最後に足す
+    # （図はリストの最後の座標を使う）
+    for k, v in list(pos.items()):
         v.sort()
+        pre = [s for s in v if s[0] <= t_end]
+        post = [s for s in v if s[0] > t_end]
+        if post and (not pre or t_end - pre[-1][0] > post[0][0] - t_end):
+            pre.append(post[0])
+        if pre:
+            pos[k] = pre
+        else:
+            del pos[k]
     return pos, attacked
 
 

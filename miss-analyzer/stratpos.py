@@ -203,6 +203,19 @@ class Run:
             if i and t - tr[i - 1][0] <= ANCHOR_AGE_MS:
                 yield str(gid), tr[i - 1][1:]
 
+    def snapshot_near(self, t):
+        """t の瞬間の立ち位置（一番近い記録。t より前に倒れた人は除く）"""
+        pts, pids = [], []
+        for pid in self.players:
+            if pid in self.deaths and self.deaths[pid] < t:
+                continue
+            tr = self.tracks.get(pid)
+            p = pos_near(tr, t) if tr else None
+            if p:
+                pts.append(p)
+                pids.append(pid)
+        return pts, pids
+
     def anchors(self, t):
         """t 時点のギミックのオブジェクト（基準点） {種類(gameID の文字列): [(x, y)]}"""
         out = defaultdict(list)
@@ -240,6 +253,24 @@ def pos_at(track, t):
             w = (t - a[0]) / (b[0] - a[0])
             return (a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w)
     return (a[1], a[2])
+
+
+NEAR_BEFORE_MS = 1000      # pos_near：この時間前から
+NEAR_AFTER_MS = 300        #   この時間後までの記録のうち、一番近いものを使う
+
+
+def pos_near(track, t):
+    """t に一番近い座標の記録（t の NEAR_BEFORE_MS 前〜 NEAR_AFTER_MS 後）。
+    座標はイベントがあったときしか記録されないので、直前の記録が古いときは直後の記録のほうが実際に近い"""
+    best = None
+    for ts, x, y in track:
+        if ts < t - NEAR_BEFORE_MS:
+            continue
+        if ts > t + NEAR_AFTER_MS:
+            break
+        if best is None or abs(ts - t) < abs(best[0] - t):
+            best = (ts, x, y)
+    return best[1:] if best else pos_at(track, t)
 
 
 # ---------------------------------------------------------------- 割り当て（ハンガリー法）
@@ -541,7 +572,8 @@ def check_run(templates, run, only_deaths=False):
             # 倒れた人も含めるため直前の座標で見る。前後 OVERKILL_NEAR_MS に致命打があれば、その瞬間の立ち位置で比べる
             ok = [k for k in run.overkills if abs(k - t) <= OVERKILL_NEAR_MS]
             ts = (min(ok) if ok else t) - 1
-        pts, pids = run.snapshot(ts)
+        # 死亡が発生したギミックは、その瞬間に一番近い座標の記録で見る（直前の記録が古いことがあるため）
+        pts, pids = run.snapshot_near(ts + 1) if only_deaths else run.snapshot(ts)
         if len(pts) < 6:
             continue
         seen.append(t)
@@ -1156,7 +1188,7 @@ def stack_check(events, run):
         hit = {e["targetID"] for e in dmg}
         holders = sorted({e["targetID"] for e in events if e.get("type") == "removedebuff" and e.get("abilityGameID") == debuff
                           and abs(e["timestamp"] - t) <= 1500 and e.get("targetID") in run.players})
-        pts, pids = run.snapshot(t - 300)
+        pts, pids = run.snapshot_near(t)   # 頭割りの瞬間に一番近い座標の記録
         pos = dict(zip(pids, pts))
         holders = [h for h in holders if h in pos]
         if not holders:
