@@ -700,27 +700,6 @@ function findBeamBaiter(pos, victims, alive) {
   return best;
 }
 
-function summarize(players, pulls) {
-  const stat = new Map([...players.keys()].map((id) => [String(id), {}]));
-  const inc = (pid, k) => { const s = stat.get(String(pid)); s[k] = (s[k] || 0) + 1; };
-  const byMech = new Map();
-  const mech = (k, name) => { if (!byMech.has(k)) byMech.set(k, new Map()); const c = byMech.get(k); c.set(name, (c.get(name) || 0) + 1); };
-  for (const p of pulls) {
-    const real = p.deaths.filter((d) => !d.wipeTail);
-    if (real.length && !real[0].mass && !real[0].baitedBy) inc(real[0].pid, "first");
-    for (const d of p.deaths) {
-      if (d.wipeTail) inc(d.pid, "tail");
-      else if (d.mass) { inc(d.pid, "mass"); mech(`${d.phase}｜${d.ability}（同時死・巻き込み）`, d.name); }
-      else if (d.baitedBy) { inc(d.pid, "mass"); mech(`${d.phase}｜${d.ability}（誘導ビームの巻き込み）`, d.name); }
-      else { inc(d.pid, "death"); mech(`${d.phase}｜${d.ability}`, d.name); }
-    }
-    for (const s of p.snaps) if (s.baiter) inc(s.baiter.pid, "bait");
-    for (const r of (p.strat || {}).rows || []) { inc(r.pid, "strat"); mech(`${r.phase}｜${r.mech}（立ち位置ずれ）`, r.name); }
-    for (const b of p.debuffs) { inc(b.pid, b.kind); mech(`${b.phase}｜${b.cause}（${b.kind}）`, b.name); }
-  }
-  return { stat, byMech };
-}
-
 // ---------------------------------------------------------------- 描画
 const roleColor = (sub) => TANKS.has(sub) ? "var(--tank)" : HEALERS.has(sub) ? "var(--healer)" : "var(--dps)";
 
@@ -845,7 +824,6 @@ function renderStratMap(r, players) {
 }
 
 function render({ rep, players, pulls }, code) {
-  const { byMech } = summarize(players, pulls);
   const kills = pulls.filter((p) => p.kill).length;
 
   const h = [`<h2 class="title">${esc(rep.title)}</h2>`,
@@ -853,15 +831,6 @@ function render({ rep, players, pulls }, code) {
     `全滅確定後${WIPE_TAIL_MS / 1000}秒以内の死亡は「全滅時」、同じ攻撃で${MASS_DEATH_MS / 1000}秒以内に${MASS_DEATH_MIN}人以上死んだものは「巻き込み死」として別集計。` +
     `誘導ビームの延長線上で死んだ人も巻き込み死に数え、ビームを誘導した人を「誘導者の可能性」に出す</p>`];
 
-
-  h.push(`<h3>ギミック別（どこで誰が）</h3><div class="scroll"><table><thead><tr><th>フェーズ｜原因</th><th>回数</th><th>内訳</th></tr></thead><tbody>`);
-  const mechs = [...byMech.entries()].map(([k, c]) => [k, c, [...c.values()].reduce((a, b) => a + b, 0)]).sort((a, b) => b[2] - a[2]).slice(0, 40);
-  for (const [k, c, total] of mechs) {
-    const who = [...c.entries()].sort((a, b) => b[1] - a[1]).map(([n, v]) => `${esc(n)}×${v}`).join("、");
-    h.push(`<tr><td>${esc(k)}</td><td class="n">${total}</td><td>${who}</td></tr>`);
-  }
-  if (!mechs.length) h.push(`<tr><td colspan="3" class="muted">なし</td></tr>`);
-  h.push("</tbody></table></div>");
 
   h.push("<h3>プル別</h3>");
   for (const p of pulls) {
