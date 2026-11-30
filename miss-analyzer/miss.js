@@ -402,7 +402,8 @@ async function checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps = [])
     r.time = mmss(r.t - f.startTime);
     for (const fl of r.flags) {
       rows.push({ pid: fl.pid, name: players.get(fl.pid).name, time: r.time, phase: phaseAt(f, r.t), mech: r.mech,
-        kind: fl.kind, dev: fl.dev, lim: fl.lim, slotRole: fl.slotRole, msg: fl.msg, type: r.type });
+        kind: fl.kind, dev: fl.dev, lim: fl.lim, slotRole: fl.slotRole, type: r.type,
+        msg: fl.msg ? fl.msg + (fl.swap != null && players.has(fl.swap) ? `（${players.get(fl.swap).name}と場所が入れ替わっていた）` : "") : fl.msg });
     }
   }
   const groups = checks.filter((r) => r.groupFlags.length).map((r) => ({ time: r.time, phase: phaseAt(f, r.t), mech: r.mech,
