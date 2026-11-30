@@ -1227,3 +1227,48 @@ def drop_overlaps(checks, special):
     """専用の判定（頭割り）が出た瞬間の、テンプレートとの比較を除く"""
     ts = [r["t"] for r in special]
     return [r for r in checks if not any(abs(r["t"] - s) <= SAME_MOMENT_MS for s in ts)]
+
+
+# ---------------------------------------------------------------- デバフ・頭上マーカーの一覧（P3・P4）
+# ギミックの開始から一定時間内に付いたギミックのデバフ（SIG_DEBUFFS）と頭上マーカーを、人ごとにまとめる
+# 開始：[名前, 開始の技（詠唱の完了）または "apoc"（水が6人に同時に付いた時刻）, 前の余裕, 後ろの長さ]
+# （頭上マーカーは詠唱の完了より前に付くので、アポカリプスと竜詩は前の余裕を広くとる）
+MECH_LIST = [("時間圧縮", {40266}, 1000, 3000), ("アポカリプス", "apoc", 15000, 45000),
+             ("光と闇の竜詩", {40239, 40301}, 6000, 15000), ("時間結晶", {40240, 40298}, 1000, 3000)]
+MECH_HIDE = {1002458, 1002459}     # 名前の無いデバフ（Unknown_99A・99B）は出さない
+
+
+def mech_debuffs(events, run):
+    """[{"name", "t", "rows": {pid: [(時刻, 種類, gameID or None, 秒 or None)]}}]（種類はデバフの gameID か "hm番号"）"""
+    out = []
+    for name, start, pre, post in MECH_LIST:
+        if start == "apoc":
+            apps = [e for e in events if e.get("type") == "applydebuff" and e.get("abilityGameID") == APOC_WATER_ID
+                    and e.get("targetID") in run.players and e.get("duration")]
+            t0 = None
+            for i, e in enumerate(apps):
+                if sum(1 for x in apps[i:] if x["timestamp"] - e["timestamp"] <= APOC_BATCH_MS) == 6:
+                    t0 = e["timestamp"]
+                    break
+        else:
+            t0 = next((e["timestamp"] for e in events if e.get("type") == "cast"
+                       and e.get("abilityGameID") in start), None)   # 詠唱の完了（デバフはその直後に付く）
+        if t0 is None:
+            continue
+        rows = defaultdict(list)
+        for e in events:
+            if not (t0 - pre <= e["timestamp"] <= t0 + post):
+                continue
+            if e.get("type") == "applydebuff" and e.get("abilityGameID") in SIG_DEBUFFS - MECH_HIDE \
+                    and e.get("targetID") in run.players:
+                dur = e.get("duration")
+                rows[e["targetID"]].append((e["timestamp"], e["abilityGameID"], round(dur / 1000) if dur else None))
+            elif e.get("type") == "headmarker":
+                pid = e.get("targetID") if e.get("targetID") in run.players else e.get("sourceID")
+                if pid in run.players:
+                    rows[pid].append((e["timestamp"], f"hm{e.get('markerID')}", None))
+        if rows:
+            # 付いた順（同じ秒に付いたものは、秒数の短い順）
+            key = lambda x: (x[0] // 1000, x[2] or 0, str(x[1]))
+            out.append({"name": name, "t": t0, "rows": {p: sorted(v, key=key) for p, v in rows.items()}})
+    return out

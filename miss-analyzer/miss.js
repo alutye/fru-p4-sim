@@ -408,7 +408,39 @@ async function checkStrat(code, f, tm, players, npcs, abil, phaseAt, snaps = [])
   const groups = checks.filter((r) => r.groupFlags.length).map((r) => ({ time: r.time, phase: phaseAt(f, r.t), mech: r.mech,
     n: r.groupFlags.length, role: r.groupFlags.filter((x) => x.kind === "role").length,
     debuff: r.groupFlags.filter((x) => x.kind === "debuff").length }));
-  return { checked: checks.length, rows, groups, snaps: checks.filter((r) => r.flags.length).slice(0, STRAT_MAP_MAX) };
+  return { checked: checks.length, rows, groups, snaps: checks.filter((r) => r.flags.length).slice(0, STRAT_MAP_MAX),
+    mechs: mechTable(events, run, abil, f) };
+}
+
+// 時間圧縮・アポカリプス・竜詩・時間結晶で、誰にどのデバフ・頭上マーカーが付いたか（fru_miss.py の mech_table）
+const ROLE8_ORDER = ["MT", "ST", "H1", "H2", "D1", "D2", "D3", "D4"];
+function mechLabel(abil, key, sec) {
+  if (typeof key === "string") return `頭上マーカー${key.slice(2)}`;
+  const name = (abil.get(key) || String(key)).replace("ディレイスペル：", "");
+  return sec ? `${name}（${sec}秒）` : name;
+}
+function mechTable(events, run, abil, f) {
+  const P = new Map([...run.players].filter(([p]) => (run.tracks.get(p) || []).length));
+  const roles = StratPos.openingRoles(run, P) || new Map();
+  const ord = (r) => (ROLE8_ORDER.includes(r) ? ROLE8_ORDER.indexOf(r) : 99);
+  return StratPos.mechDebuffs(events, run).map((m) => ({
+    name: m.name, time: mmss(m.t - f.startTime),
+    rows: [...new Set([...m.rows.keys(), ...[...P.keys()].filter((p) => !run.deaths.has(p) || run.deaths.get(p) > m.t)])]
+      .map((pid) => { const v = (m.rows.get(pid) || []).map(([, k, s]) => mechLabel(abil, k, s)); return { pid, role: roles.get(pid) || "", items: v.length ? v : ["なし"] }; })
+      .sort((a, b) => ord(a.role) - ord(b.role) || a.pid - b.pid),
+  }));
+}
+function renderMechs(mechs, players) {
+  const h = [`<h4>デバフ・頭上マーカー</h4><p class="sub">各ギミックの開始時に付いたデバフ（秒数）と頭上マーカー。ロールは P1 開幕の散開から決めたもの。</p>`];
+  for (const m of mechs) {
+    h.push(`<p class="sub"><b>${esc(m.name)}（${m.time}）</b></p><div class="scroll"><table><thead><tr><th>ロール</th><th>プレイヤー</th><th>デバフ・頭上マーカー</th></tr></thead><tbody>`);
+    for (const r of m.rows) {
+      const a = players.get(r.pid);
+      h.push(`<tr><td>${esc(r.role)}</td><td>${esc(a.name)}（${esc(job(a.subType))}）</td><td>${esc(r.items.join("、"))}</td></tr>`);
+    }
+    h.push("</tbody></table></div>");
+  }
+  return h.join("");
 }
 
 async function fetchEvents(code, fight, dataType) {
@@ -876,6 +908,7 @@ function render({ rep, players, pulls }, code) {
     }
     if (!p.deaths.length && !p.debuffs.length) h.push(`<p class="sub">死亡・ミスデバフなし</p>`);
     if (p.dps) h.push(renderDps(p.dps));
+    if (p.strat && p.strat.mechs && p.strat.mechs.length) h.push(renderMechs(p.strat.mechs, players));
     if (p.strat) h.push(renderStrat(p.strat, players));
     h.push("</details>");
   }

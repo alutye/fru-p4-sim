@@ -805,5 +805,45 @@ const StratPos = (() => {
   // 専用の判定（頭割り）が出た瞬間の、テンプレートとの比較を除く
   const dropOverlaps = (checks, special) => checks.filter((r) => !special.some((s) => Math.abs(r.t - s.t) <= SAME_MOMENT_MS));
 
-  return { makeRun, checkRun, expectedAt, fofCheck, apocCheck, towerCheck, stackCheck, dropOverlaps, deathNear, ROLE_NAMES };
+  // ---------------------------------------------------------------- デバフ・頭上マーカーの一覧（stratpos.py の mech_debuffs）
+  const MECH_LIST = [["時間圧縮", new Set([40266]), 1000, 3000], ["アポカリプス", "apoc", 15000, 45000],
+    ["光と闇の竜詩", new Set([40239, 40301]), 6000, 15000], ["時間結晶", new Set([40240, 40298]), 1000, 3000]];
+  const MECH_HIDE = new Set([1002458, 1002459]);
+  function mechDebuffs(events, run) {
+    const out = [];
+    for (const [name, start, pre, post] of MECH_LIST) {
+      let t0 = null;
+      if (start === "apoc") {
+        const apps = events.filter((e) => e.type === "applydebuff" && e.abilityGameID === APOC_WATER_ID && run.players.has(e.targetID) && e.duration);
+        for (let i = 0; i < apps.length; i++) {
+          if (apps.slice(i).filter((x) => x.timestamp - apps[i].timestamp <= APOC_BATCH_MS).length === 6) { t0 = apps[i].timestamp; break; }
+        }
+      } else {
+        const e = events.find((x) => x.type === "cast" && start.has(x.abilityGameID));
+        t0 = e ? e.timestamp : null;
+      }
+      if (t0 == null) continue;
+      const rows = new Map();
+      const add = (p, v) => { if (!rows.has(p)) rows.set(p, []); rows.get(p).push(v); };
+      for (const e of events) {
+        if (!(t0 - pre <= e.timestamp && e.timestamp <= t0 + post)) continue;
+        if (e.type === "applydebuff" && SIG_DEBUFFS.has(e.abilityGameID) && !MECH_HIDE.has(e.abilityGameID) && run.players.has(e.targetID)) {
+          add(e.targetID, [e.timestamp, e.abilityGameID, e.duration ? pyRound(e.duration / 1000) : null]);
+        } else if (e.type === "headmarker") {
+          const pid = run.players.has(e.targetID) ? e.targetID : e.sourceID;
+          if (run.players.has(pid)) add(pid, [e.timestamp, `hm${e.markerID}`, null]);
+        }
+      }
+      if (rows.size) {
+        // 付いた順（同じ秒に付いたものは、秒数の短い順）
+        const cmp = (a, b) => Math.floor(a[0] / 1000) - Math.floor(b[0] / 1000) || (a[2] || 0) - (b[2] || 0) ||
+          (String(a[1]) < String(b[1]) ? -1 : String(a[1]) > String(b[1]) ? 1 : 0);
+        for (const v of rows.values()) v.sort(cmp);
+        out.push({ name, t: t0, rows });
+      }
+    }
+    return out;
+  }
+
+  return { makeRun, checkRun, expectedAt, fofCheck, apocCheck, towerCheck, stackCheck, dropOverlaps, mechDebuffs, openingRoles, deathNear, ROLE_NAMES };
 })();

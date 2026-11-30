@@ -371,7 +371,45 @@ def check_strat(api, code, fight, tm, players, npcs, abil, phase_at, snaps=()):
                "role": sum(f["kind"] == "role" for f in r["group_flags"]),
                "debuff": sum(f["kind"] == "debuff" for f in r["group_flags"])} for r in checks if r["group_flags"]]
     return {"checked": len(checks), "rows": rows, "groups": groups,
-            "snaps": [r for r in checks if r["flags"]][:STRAT_MAP_MAX]}
+            "snaps": [r for r in checks if r["flags"]][:STRAT_MAP_MAX],
+            "mechs": mech_table(events, run, abil, fight)}
+
+
+ROLE8_ORDER = ["MT", "ST", "H1", "H2", "D1", "D2", "D3", "D4"]
+
+
+def mech_label(abil, key, sec):
+    """デバフ・頭上マーカーの表示名（「ディレイスペル：」は省き、秒数を付ける）"""
+    if isinstance(key, str):
+        return f"頭上マーカー{key[2:]}"
+    name = abil.get(key, str(key)).replace("ディレイスペル：", "")
+    return f"{name}（{sec}秒）" if sec else name
+
+
+def mech_table(events, run, abil, fight):
+    """時間圧縮・アポカリプス・竜詩・時間結晶で、誰にどのデバフ・頭上マーカーが付いたか"""
+    roles = stratpos.opening_roles(run, {p: a for p, a in run.players.items() if run.tracks.get(p)}) or {}
+    out = []
+    for m in stratpos.mech_debuffs(events, run):
+        alive = [p for p in run.players if run.tracks.get(p) and run.deaths.get(p, math.inf) > m["t"]]
+        rows = [{"pid": p, "role": roles.get(p, ""), "items": [mech_label(abil, k, s) for _, k, s in m["rows"].get(p, [])] or ["なし"]}
+                for p in dict.fromkeys(list(m["rows"]) + alive)]
+        rows.sort(key=lambda r: (ROLE8_ORDER.index(r["role"]) if r["role"] in ROLE8_ORDER else 99, r["pid"]))
+        out.append({"name": m["name"], "time": mmss(m["t"] - fight["startTime"]), "rows": rows})
+    return out
+
+
+def render_mechs(mechs, players):
+    h = ["<h3 class='st'>デバフ・頭上マーカー</h3><div class='sub'>各ギミックの開始時に付いたデバフ（秒数）と頭上マーカー。"
+         "ロールは P1 開幕の散開から決めたもの。</div>"]
+    for m in mechs:
+        h.append(f"<h4>{esc(m['name'])}（{m['time']}）</h4><table><tr><th>ロール</th><th>プレイヤー</th><th>デバフ・頭上マーカー</th></tr>")
+        for r in m["rows"]:
+            a = players[r["pid"]]
+            h.append(f"<tr><td>{esc(r['role'])}</td><td>{esc(a['name'])}（{esc(JOBS.get(a['subType'], a['subType']))}）</td>"
+                     f"<td>{esc('、'.join(r['items']))}</td></tr>")
+        h.append("</table>")
+    return "".join(h)
 
 
 def fetch_events(api, code, fight, data_type):
@@ -845,6 +883,8 @@ def render(rep, code, players, pulls):
             h.append("<div class='sub'>死亡・ミスデバフなし</div>")
         if p.get("dps"):
             h.append(render_dps(p["dps"]))
+        if st and st.get("mechs"):
+            h.append(render_mechs(st["mechs"], players))
         if st:
             h.append(render_strat(st, players))
         h.append("</details>")
