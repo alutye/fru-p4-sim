@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FF Logs ミス解析</title>
+<meta name="description" content="FF Logs のログから、絶もうひとつの未来で誰がどこでミスしたか（死亡・立ち位置のずれ・誘導ミス・火力）をまとめます。">
+<meta property="og:title" content="FF Logs ミス解析（絶もうひとつの未来）">
+<meta property="og:description" content="FF Logs のログから、誰がどこでミスしたか（死亡・立ち位置のずれ・誘導ミス・火力）をまとめます。開くには FF Logs へのログインが必要です。">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://alutye.github.io/fru-sim/miss-analyzer/">
+<meta name="theme-color" content="#3b6fe0">
 <style>
 :root{
   --bg:#f6f6f8; --panel:#fff; --text:#1d1e24; --muted:#6b6b78; --line:#e2e2e8; --head:#f0f0f4;
@@ -52,6 +58,7 @@ td.n{text-align:right;font-variant-numeric:tabular-nums}
 details{background:var(--panel);border:1px solid var(--line);border-radius:8px;margin:8px 0;padding:6px 12px}
 summary{cursor:pointer;padding:4px 0}
 .tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:4px;background:var(--tag);margin-left:4px}
+.share{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}
 .snap{margin:10px 0} .map{display:block;width:100%;max-width:460px;height:auto;border-radius:8px;margin:6px 0}
 </style>
 </head>
@@ -74,9 +81,9 @@ summary{cursor:pointer;padding:4px 0}
   <div id="result"></div>
 </main>
 <!-- 更新したら APP_VERSION と ?v= を変える（ブラウザに古い JS・テンプレートが残らないように） -->
-<script>window.APP_VERSION = "2026-11-30o";</script>
-<script src="config.js?v=2026-11-30o"></script>
-<script src="stratpos.js?v=2026-11-30o"></script>
-<script src="miss.js?v=2026-11-30o"></script>
+<script>window.APP_VERSION = "2026-11-30q";</script>
+<script src="config.js?v=2026-11-30q"></script>
+<script src="stratpos.js?v=2026-11-30q"></script>
+<script src="miss.js?v=2026-11-30q"></script>
 </body>
 </html>
