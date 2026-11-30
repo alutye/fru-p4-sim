@@ -1055,3 +1055,66 @@ def apoc_check(events, run):
                     "type": "頭割り", "flags": flags, "group_flags": [], "anchors": {},
                     "mech_label": f"{APOC_NAME}（{k + 1}回目の頭割り）"})
     return out
+
+
+# ---------------------------------------------------------------- ギミック別：塔の人数不足（P1 バーンストライク）
+# 塔に人が足りないと「大爆発」（全体攻撃）になる。大爆発が起きた塔について、塔が解決した瞬間に
+# ほかの塔にも爆印（タンク）にもかかわっていなかった人のうち、その塔に一番近い人を「塔に入るのが遅れた可能性」とする
+TOWER_FAIL_IDS = {40136}                    # 大爆発
+TOWER_SOAK_IDS = {40125, 40126, 40127, 40135}  # 爆発（塔の命中）
+TOWER_TANK_IDS = {40169}                    # 爆印（タンクの担当）
+TOWER_WINDOW_MS = 5000                      # 大爆発のこの時間前までの塔の解決を見る
+TOWER_NAME = "バーンストライクの塔"
+DIRS = ["北", "北東", "東", "南東", "南", "南西", "西", "北西"]
+
+
+def dir_name(p):
+    """フィールド中心から見た方角（8方位）"""
+    ang = math.degrees(math.atan2(p[0] - CENTER[0], -(p[1] - CENTER[1]))) % 360
+    return DIRS[int((ang + 22.5) // 45) % 8]
+
+
+def tower_check(events, run):
+    """塔に人が足りず大爆発が起きたとき、遅れた可能性のある人を出す。戻り値は check_run と同じ形のリスト"""
+    out = []
+    fails = [e for e in events if e.get("type") == "cast" and e.get("abilityGameID") in TOWER_FAIL_IDS
+             and "x" in (e.get("sourceResources") or {})]
+    for n, fe in enumerate(fails, 1):
+        r = fe["sourceResources"]
+        T = (r["x"] / 100, r["y"] / 100)
+        tf = fe["timestamp"]
+        # 塔の解決：大爆発の少し前に、同じ位置の塔が撃った「爆発」
+        casts = [e for e in events if e.get("type") == "cast" and e.get("abilityGameID") in TOWER_SOAK_IDS
+                 and tf - TOWER_WINDOW_MS <= e["timestamp"] <= tf]
+        same = [e for e in casts if "x" in (e.get("sourceResources") or {})
+                and math.dist((e["sourceResources"]["x"] / 100, e["sourceResources"]["y"] / 100), T) <= 1.0]
+        if not same:
+            continue
+        tc = same[-1]["timestamp"]
+        towers = [(e["sourceResources"]["x"] / 100, e["sourceResources"]["y"] / 100) for e in casts
+                  if "x" in (e.get("sourceResources") or {})]
+        dmg = [e for e in events if e.get("type") == "damage" and tc <= e["timestamp"] <= tc + 1500
+               and e.get("targetID") in run.players]
+        busy = {e["targetID"] for e in dmg if e.get("abilityGameID") in TOWER_SOAK_IDS | TOWER_TANK_IDS}
+        here = [e["targetID"] for e in dmg if e.get("abilityGameID") == same[-1]["abilityGameID"]]
+        t = min((e["timestamp"] for e in dmg if e.get("abilityGameID") == same[-1]["abilityGameID"]), default=tc + 600)
+        pts, pids = run.snapshot(t)
+        pos = dict(zip(pids, pts))
+        cand = [p for p in pids if p not in busy]
+        if not cand:
+            continue
+        late = min(cand, key=lambda p: math.dist(pos[p], T))
+        d0 = math.dist(pos[late], T)
+        lpts, lpids = run.snapshot(tf)
+        d1 = math.dist(lpts[lpids.index(late)], T) if late in lpids else None
+        where = dir_name(T)
+        msg = (f"{where}の塔（{len(here)}人しか入っていなかった）に入るのが遅れた可能性："
+               f"塔の解決の瞬間に塔の中心から{d0:.1f}ヤルム" + (f"（大爆発の時点で{d1:.1f}ヤルム）" if d1 is not None else ""))
+        # 時刻は大爆発が当たった時刻（死亡が発生したギミックの判定に使う）。立ち位置は塔の解決の瞬間
+        tb = min((e["timestamp"] for e in events if e.get("type") == "damage" and e.get("abilityGameID") in TOWER_FAIL_IDS
+                  and e["timestamp"] >= tf), default=tf)
+        out.append({"cp": {"name": TOWER_NAME, "occurrence": n, "ability": None}, "t": tb, "pids": pids, "pts": pts,
+                    "expected": [(T[0], T[1], 3.0) if p == late else (pos[p][0], pos[p][1], 0.8) for p in pids],
+                    "type": "塔", "flags": [{"pid": late, "kind": "tower", "dev": d0, "msg": msg}], "group_flags": [],
+                    "anchors": {"tower": towers}, "mech_label": f"{TOWER_NAME}（{where}の塔で大爆発）"})
+    return out
