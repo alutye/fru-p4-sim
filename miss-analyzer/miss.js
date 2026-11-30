@@ -36,7 +36,6 @@ const JOBS = {
   Viper: "ヴァイパー", Bard: "詩人", Machinist: "機工", Dancer: "踊り子",
   BlackMage: "黒", Summoner: "召喚", RedMage: "赤", Pictomancer: "ピクト", BlueMage: "青",
 };
-const ROLE_ORDER = Object.keys(JOBS);
 const TANKS = new Set(["Paladin", "Warrior", "DarkKnight", "Gunbreaker"]);
 const HEALERS = new Set(["WhiteMage", "Scholar", "Astrologian", "Sage"]);
 
@@ -713,34 +712,14 @@ function renderStratMap(r, players) {
 }
 
 function render({ rep, players, pulls }, code) {
-  const { stat, byMech } = summarize(players, pulls);
-  const S = (pid, k) => stat.get(String(pid))[k] || 0;
-  let order = [...players.keys()].sort((a, b) => {
-    const ra = ROLE_ORDER.indexOf(players.get(a).subType), rb = ROLE_ORDER.indexOf(players.get(b).subType);
-    return (ra < 0 ? 99 : ra) - (rb < 0 ? 99 : rb) || players.get(a).name.localeCompare(players.get(b).name);
-  });
-  const active = new Set([...pulls.flatMap((p) => p.deaths.map((d) => d.pid)), ...pulls.flatMap((p) => p.debuffs.map((b) => b.pid)),
-    ...pulls.flatMap((p) => ((p.strat || {}).rows || []).map((r) => r.pid))]);
-  order = order.filter((pid) => active.has(pid) || players.size <= 8);
-  order.sort((a, b) => (S(b, "first") + S(b, "bait")) - (S(a, "first") + S(a, "bait")) || S(b, "death") - S(a, "death") || S(b, "strat") - S(a, "strat") ||
-    (S(b, "被ダメ上昇") + S(b, "与ダメ低下")) - (S(a, "被ダメ上昇") + S(a, "与ダメ低下")));
+  const { byMech } = summarize(players, pulls);
   const kills = pulls.filter((p) => p.kill).length;
-  const cell = (v, cls) => `<td class="n ${v ? cls : "muted"}">${v}</td>`;
 
   const h = [`<h2 class="title">${esc(rep.title)}</h2>`,
     `<p class="sub">${pulls.length} プル（クリア ${kills}）・<a href="${SITE}/reports/${code}" target="_blank" rel="noopener">FF Logsで開く</a>・` +
     `全滅確定後${WIPE_TAIL_MS / 1000}秒以内の死亡は「全滅時」、同じ攻撃で${MASS_DEATH_MS / 1000}秒以内に${MASS_DEATH_MIN}人以上死んだものは「巻き込み死」として別集計。` +
     `誘導ビームの延長線上で死んだ人も巻き込み死に数え、ビームを誘導した人を「誘導者の可能性」に出す</p>`];
 
-  h.push(`<h3>人別まとめ</h3><div class="scroll"><table><thead><tr><th>プレイヤー</th><th>ジョブ</th><th>最初に死んだ回数</th><th>死亡</th>` +
-    `<th>被ダメ上昇</th><th>与ダメ低下</th><th>誘導者の可能性</th><th>立ち位置ずれ</th><th class="muted">巻き込み死</th><th class="muted">全滅時の死亡</th></tr></thead><tbody>`);
-  for (const pid of order) {
-    const a = players.get(pid);
-    h.push(`<tr><td>${esc(a.name)}</td><td>${esc(job(a.subType))}</td>${cell(S(pid, "first"), "bad")}${cell(S(pid, "death"), "warn")}` +
-      `${cell(S(pid, "被ダメ上昇"), "warn")}${cell(S(pid, "与ダメ低下"), "warn")}${cell(S(pid, "bait"), "bad")}${cell(S(pid, "strat"), "warn")}` +
-      `<td class="n muted">${S(pid, "mass")}</td><td class="n muted">${S(pid, "tail")}</td></tr>`);
-  }
-  h.push("</tbody></table></div>");
 
   h.push(`<h3>ギミック別（どこで誰が）</h3><div class="scroll"><table><thead><tr><th>フェーズ｜原因</th><th>回数</th><th>内訳</th></tr></thead><tbody>`);
   const mechs = [...byMech.entries()].map(([k, c]) => [k, c, [...c.values()].reduce((a, b) => a + b, 0)]).sort((a, b) => b[2] - a[2]).slice(0, 40);

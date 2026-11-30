@@ -90,13 +90,6 @@ JOBS = {
     "BlackMage": "黒", "Summoner": "召喚", "RedMage": "赤", "Pictomancer": "ピクト",
     "BlueMage": "青",
 }
-ROLE_ORDER = ["Paladin", "Warrior", "DarkKnight", "Gunbreaker",
-              "WhiteMage", "Scholar", "Astrologian", "Sage",
-              "Monk", "Dragoon", "Ninja", "Samurai", "Reaper", "Viper",
-              "Bard", "Machinist", "Dancer",
-              "BlackMage", "Summoner", "RedMage", "Pictomancer", "BlueMage"]
-
-
 # ---------------------------------------------------------------- 設定・認証
 def load_config():
     cfg = {}
@@ -686,14 +679,7 @@ def render_snapshot(snap, players):
 
 
 def render(rep, code, players, pulls):
-    stat, by_mech = summarize(players, pulls)
-    order = sorted(players, key=lambda pid: (
-        ROLE_ORDER.index(players[pid]["subType"]) if players[pid]["subType"] in ROLE_ORDER else 99,
-        players[pid]["name"]))
-    # このレポートに実際に参加していた人だけ
-    active = {d["pid"] for p in pulls for d in p["deaths"]} | {b["pid"] for p in pulls for b in p["debuffs"]} \
-        | {r["pid"] for p in pulls for r in (p.get("strat") or {}).get("rows", [])}
-    order = [pid for pid in order if pid in active or len(players) <= 8]
+    _, by_mech = summarize(players, pulls)
     kills = sum(p["kill"] for p in pulls)
 
     h = [f"<!DOCTYPE html><html lang='ja'><head><meta charset='utf-8'><title>ミス解析 - {esc(rep['title'])}</title>"
@@ -706,25 +692,6 @@ def render(rep, code, players, pulls):
              f"「巻き込み死」（誘導ミス等、原因が別の人の可能性）として別集計。"
              f"誘導ビームの延長線上で死んだ人も巻き込み死に数え、ビームを誘導した人を「誘導者の可能性」に出す</div>")
 
-    # 人別
-    h.append("<h2>人別まとめ</h2><table><tr><th>プレイヤー</th><th>ジョブ</th><th>最初に死んだ回数</th>"
-             "<th>死亡</th><th>被ダメ上昇</th><th>与ダメ低下</th><th>誘導者の可能性</th><th>立ち位置ずれ</th><th class='dim'>巻き込み死</th>"
-             "<th class='dim'>全滅時の死亡</th></tr>")
-    mx = max([stat[pid]["first"] for pid in order] + [1])
-    for pid in sorted(order, key=lambda x: (-stat[x]["first"] - stat[x]["bait"], -stat[x]["death"], -stat[x]["strat"],
-                                             -(stat[x]["被ダメ上昇"] + stat[x]["与ダメ低下"]))):
-        s, a = stat[pid], players[pid]
-        bar = f"<span class='bar' style='width:{int(60 * s['first'] / mx)}px'></span> " if s["first"] else ""
-        h.append(f"<tr><td>{esc(a['name'])}</td><td>{esc(JOBS.get(a['subType'], a['subType']))}</td>"
-                 f"<td class='n {'bad' if s['first'] else 'dim'}'>{bar}{s['first']}</td>"
-                 f"<td class='n {'warn' if s['death'] else 'dim'}'>{s['death']}</td>"
-                 f"<td class='n {'warn' if s['被ダメ上昇'] else 'dim'}'>{s['被ダメ上昇']}</td>"
-                 f"<td class='n {'warn' if s['与ダメ低下'] else 'dim'}'>{s['与ダメ低下']}</td>"
-                 f"<td class='n {'bad' if s['bait'] else 'dim'}'>{s['bait']}</td>"
-                 f"<td class='n {'warn' if s['strat'] else 'dim'}'>{s['strat']}</td>"
-                 f"<td class='n dim'>{s['mass']}</td>"
-                 f"<td class='n dim'>{s['tail']}</td></tr>")
-    h.append("</table>")
 
     # ギミック別
     h.append("<h2>ギミック別（どこで誰が）</h2><table><tr><th>フェーズ｜原因</th><th>回数</th><th>内訳</th></tr>")
@@ -873,24 +840,12 @@ def render_strat_map(r, players):
             "◆ ギミックのオブジェクト ／ 上が北</div></div>")
 
 
-def print_summary(players, pulls):
-    stat, _ = summarize(players, pulls)
-    rows = [(players[pid]["name"], JOBS.get(players[pid]["subType"], players[pid]["subType"]), s)
-            for pid, s in stat.items() if sum(s.values())]
-    rows.sort(key=lambda r: (-r[2]["first"] - r[2]["bait"], -r[2]["death"]))
-    print("\n=== 人別まとめ（最初に死んだ回数 / 死亡 / 被ダメ上昇 / 与ダメ低下 / 誘導者の可能性 / 立ち位置ずれ / 巻き込み死）===")
-    for name, job, s in rows:
-        print(f"  {name:<20} {job:<6} 先死{s['first']:>3}  死亡{s['death']:>3}  "
-              f"被ダメ{s['被ダメ上昇']:>3}  与ダメ{s['与ダメ低下']:>3}  誘導{s['bait']:>3}  位置ずれ{s['strat']:>3}  巻き込み{s['mass']:>3}")
-
-
 def main():
     url = sys.argv[1] if len(sys.argv) > 1 else input("FF Logs のURLを貼り付けて Enter: ")
     code, fight_sel = parse_url(url)
     cfg = load_config()
     api = Api(get_token(cfg["client_id"], cfg["client_secret"]))
     rep, players, pulls = analyze(api, code, fight_sel, cfg)
-    print_summary(players, pulls)
     out = HERE / "reports" / f"miss_{code}{'_' + fight_sel if fight_sel else ''}.html"
     out.parent.mkdir(exist_ok=True)
     out.write_text(render(rep, code, players, pulls), encoding="utf-8")
