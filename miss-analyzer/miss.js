@@ -954,6 +954,59 @@ function render({ rep, players, pulls }, code) {
   $("#result").innerHTML = h.join("");
 }
 
+// ---------------------------------------------------------------- Discord に貼る用の文章
+const DISCORD_MAX = 1900;  // Discord の1メッセージは2000文字まで（リンクの分を残す）
+const plain = (s) => String(s).replace(/<[^>]+>/g, "").replace(/ディレイスペル：/g, "");
+function discordText({ rep, players, pulls }, shareUrl) {
+  const who = (pid) => { const a = players.get(Number(pid)); return a ? `${a.name}（${job(a.subType)}）` : "?"; };
+  const kills = pulls.filter((p) => p.kill).length;
+  const lines = [`**${plain(rep.title)}**　${pulls.length}プル（クリア${kills}）`];
+  for (const p of pulls) {
+    const res = p.kill ? "クリア" : `全滅 ${p.lastPhase.split(":")[0]}${p.percent != null ? ` 残り${p.percent.toFixed(1)}%` : ""}`;
+    lines.push("", `**#${p.id} ${res}**（${p.duration}）`);
+    const { moments } = buildMoments(p);
+    for (const m of moments) {
+      const head = m.snap ? m.snap.ability : m.checks.length ? m.checks[0].mech : m.groups[0].mech;
+      const items = [];
+      for (const r of m.rows) items.push(`${who(r.pid)} ${plain(r.msg || stratWhat(r))}`);
+      for (const g of m.groups) items.push(`全体：${g.n}人がクリアログと違う位置`);
+      const bt = m.snap && m.snap.baiter;
+      if (bt) items.push(`誘導者の可能性：${who(bt.pid)}`);
+      const dead = m.deaths.filter((d) => !d.wipeTail).map((d) => d.name);
+      if (dead.length) items.push(`死亡：${dead.join("、")}`);
+      if (!items.length) continue;
+      lines.push(`- ${m.snap ? m.snap.time : m.checks.length ? m.checks[0].time : m.groups[0].time} ${plain(head)}`);
+      for (const it of items) lines.push(`  - ${it}`);
+    }
+    if (!moments.length && p.deaths.length) {
+      const d = p.deaths.find((x) => !x.wipeTail) || p.deaths[0];
+      lines.push(`- 最初の死亡：${d.name}（${d.time} ${plain(d.ability)}）`);
+    }
+  }
+  let text = lines.join("\n");
+  if (text.length > DISCORD_MAX) text = text.slice(0, DISCORD_MAX).replace(/\n[^\n]*$/, "") + "\n…（続きはリンク先）";
+  return `${text}\n${shareUrl}`;
+}
+function addShareButton(data, url) {
+  const shareUrl = `${redirectUri()}?url=${encodeURIComponent(url)}`;
+  const text = discordText(data, shareUrl);
+  const box = document.createElement("div");
+  box.className = "share";
+  box.innerHTML = `<button type="button" id="share">Discord 用にコピー</button> <span class="sub" id="share-msg">` +
+    `要点と結果ページのリンクをコピーします（開いた人も各自 FF Logs へのログインが必要）</span>`;
+  $("#result").prepend(box);
+  $("#share").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(text); $("#share-msg").textContent = "コピーしました。Discord に貼り付けてください。"; }
+    catch {
+      // クリップボードが使えないときは、選んでコピーできるように文章を出す
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.rows = 10; ta.style.width = "100%";
+      box.append(ta); ta.select();
+      $("#share-msg").textContent = "自動でコピーできませんでした。下の文章をコピーしてください。";
+    }
+  });
+}
+
 // ---------------------------------------------------------------- 起動
 async function run(url) {
   const btn = $("#go");
@@ -964,6 +1017,7 @@ async function run(url) {
     if (!validToken()) { status("FF Logs のログイン画面に移動します…"); await login(url); return; }
     const data = await analyze(code, fightSel);
     render(data, code);
+    addShareButton(data, url);
     status("");
     history.replaceState(null, "", `${redirectUri()}?url=${encodeURIComponent(url)}`);
   } catch (e) {
