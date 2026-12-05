@@ -135,6 +135,21 @@ function spotsFor(d) {
   return out;
 }
 
+// 行く場所の〇：各人の担当位置を、近いもの（頭割りと合流する赤エアロ）でまとめる。
+// 〇の中心はまとめた位置の平均。判定もこの〇で行う（ガイドと判定を必ず一致させる）
+function circles(d) {
+  const sp = spotsFor(d), cs = [];
+  for (const r of ROLES) {
+    const p = sp[r].pos;
+    let c = cs.find(c => c.pts.some(q => Math.hypot(p[0] - q[0], p[1] - q[1]) < TOL));
+    if (!c) cs.push(c = { pts: [], rs: [], name: p[2] });
+    c.pts.push(p); c.rs.push(r);
+    if (p[2].includes('頭割り')) c.name = p[2];
+  }
+  for (const c of cs) { c.x = c.pts.reduce((a, q) => a + q[0], 0) / c.pts.length; c.y = c.pts.reduce((a, q) => a + q[1], 0) / c.pts.length; }
+  return cs;
+}
+
 function newDeal() {
   const ks = shuffle(KINDS.slice());
   deal = { purple: Math.random() < .5 ? 'NE' : 'NW' }; ROLES.forEach((r, i) => deal[r] = ks[i]);
@@ -179,21 +194,12 @@ function drawArena() {
   s += `<circle r="1.6" fill="#c9d4ff" fill-opacity=".25" stroke="#c9d4ff" stroke-width=".2"/><text y=".55" font-size="1.3" text-anchor="middle" fill="#fff">ボス</text>`;
   // 行く場所のガイド（答える前）：散開の担当位置すべてを〇で出す（どれが自分かは出さない）
   if (!answer && $('guide').checked) {
-    const seen = [], sp = spotsFor(deal);
-    for (const r of ROLES) for (const p of [sp[r].pos, sp[r].alt]) {
-      // 頭割りと、そこに合流する赤エアロ（1.8ヤルム差）は1つの〇にまとめる
-      if (!p || seen.some(q => Math.hypot(p[0] - q[0], p[1] - q[1]) < 2.5)) continue;
-      seen.push(p);
-      s += `<circle cx="${p[0]}" cy="${p[1]}" r="${TOL}" fill="rgba(255,255,255,.12)" stroke="#fff" stroke-width=".22" stroke-dasharray=".7 .45"/>`;
-    }
+    for (const c of circles(deal))
+      s += `<circle cx="${c.x}" cy="${c.y}" r="${TOL}" fill="rgba(255,255,255,.12)" stroke="#fff" stroke-width=".22" stroke-dasharray=".7 .45"/>`;
   }
   if (answer) {
-    const sp = spotsFor(deal);
-    // 正解の担当位置（同じ場所の人はまとめる）
-    const groups = {};
-    for (const r of ROLES) { const p = sp[r].pos; const key = p[0] + ',' + p[1]; (groups[key] ||= { p, rs: [] }).rs.push(r); }
-    for (const g of Object.values(groups)) {
-      const [x, y] = g.p, mine = g.rs.includes(me);
+    for (const g of circles(deal)) {
+      const x = g.x, y = g.y, mine = g.rs.includes(me);
       s += `<circle class="pop" cx="${x}" cy="${y}" r="${TOL}" fill="${mine ? 'rgba(61,220,132,.3)' : 'rgba(255,255,255,.1)'}" stroke="${mine ? '#3ddc84' : '#ffffffaa'}" stroke-width="${mine ? .35 : .22}" stroke-dasharray="${mine ? '' : '.6 .4'}"/>`;
       g.rs.forEach((r, i) => {
         const d = deal[r], ox = x + (i - (g.rs.length - 1) / 2) * 2.3, oy = y + (y > 10 ? -3.6 : 3.6);
@@ -208,23 +214,25 @@ function drawArena() {
 }
 
 function judge(p) {
-  const sp = spotsFor(deal)[me], strict = $('strict').checked;
-  const d = q => Math.hypot(p[0] - q[0], p[1] - q[1]);
-  const dMain = d(sp.pos), dAlt = sp.alt ? d(sp.alt) : Infinity;
-  const good = dMain <= TOL || (!strict && dAlt <= TOL);
-  const k = deal[me];
+  const sp = spotsFor(deal)[me], strict = $('strict').checked, k = deal[me];
+  const cs = circles(deal), dist = c => Math.hypot(p[0] - c.x, p[1] - c.y);
+  const mate = ROLES.find(o => o !== me && deal[o].id === k.id);
+  const own = cs.find(c => c.rs.includes(me)), alt = sp.alt ? cs.find(c => c.rs.includes(mate)) : null;
+  const hit = cs.filter(c => dist(c) <= TOL).sort((a, b) => dist(a) - dist(b))[0] || null;
+  const good = !!hit && (hit === own || (!strict && hit === alt));
   answer = { p, ok: good };
   total++; if (good) ok++;
   try { localStorage.setItem('ct-score', JSON.stringify([ok, total])); } catch (e) {}
   $('verdict').textContent = good ? '正解' : 'ミス';
   $('verdict').className = 'verdict ' + (good ? 'ok' : 'ng');
-  const target = sp.alt && !strict ? `${sp.pos[2]} か ${sp.alt[2]}（ペアと左右で分ける）` : sp.pos[2];
-  const used = dMain <= dAlt || strict ? sp.pos : sp.alt;
+  const target = alt && !strict ? `${own.name} か ${alt.name}（ペアと左右で分ける）` : own.name;
+  const used = good ? hit : own;
   let why = `${k.col === 'r' ? '赤' : '青'}（聖竜の${k.dragon}${k.sec}秒）＋${k.spell} → ${target}。`;
-  if (!good) why += ` 担当位置から ${Math.min(dMain, dAlt).toFixed(1)} ヤルム離れていました。`;
-  else why += ` 担当位置からのずれ ${(dMain <= dAlt || strict ? dMain : dAlt).toFixed(1)} ヤルム。`;
+  if (good) why += ` 〇の中心からのずれ ${dist(hit).toFixed(1)} ヤルム。`;
+  else if (hit) why += ` 入ったのは ${hit.name} の〇（${hit.rs.join('・')} の場所）でした。`;
+  else why += ` どの〇にも入っていませんでした（自分の〇の中心から ${dist(own).toFixed(1)} ヤルム）。`;
   why += ` 紫（スロウ）の砂時計は${deal.purple === 'NE' ? '北東と南西' : '北西と南東'}。`;
-  if (k.id === 'rl' && used[2].includes('頭割り')) why += ' 紫の砂時計側の赤エアロは、青3人の頭割りに一緒に入ります（4人）。';
+  if (k.id === 'rl' && used.name.includes('頭割り')) why += ' 紫の砂時計側の赤エアロは、青3人の頭割りに一緒に入ります（4人）。';
   if (k.id === 'bw') why += ' あなたのウォタガに、南の紫の砂時計側の4人が入ります。';
   if (strict && sp.alt) why += ` ペアの相手より優先順位が${sp.pos[0] < 0 ? '上なので西側' : '下なので東側'}。`;
   $('why').textContent = why;
@@ -237,7 +245,7 @@ function judge(p) {
 svg.addEventListener('click', e => {
   if (answer) return;
   const m = svg.getScreenCTM().inverse(), pt = new DOMPoint(e.clientX, e.clientY).matrixTransform(m);
-  if (Math.hypot(pt.x, pt.y) > R + .5) return;
+  if (Math.hypot(pt.x, pt.y) > R + TOL) return;
   judge([pt.x, pt.y]);
 });
 $('roles').addEventListener('click', e => {
