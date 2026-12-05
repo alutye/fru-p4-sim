@@ -73,6 +73,7 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
     </div>
     <div class="card">
       <div class="row"><span class="score" id="score">0 / 0</span><button class="btn" id="reset">成績リセット</button></div>
+      <label class="opt"><input type="checkbox" id="guide" checked>行く場所の候補を〇で表示する</label>
       <label class="opt"><input type="checkbox" id="strict" checked>ペアの左右も判定する（優先 H1→MT→ST→D1→D2→D3→D4→H2、上の人が西側）</label>
       <h2 style="margin-top:6px">担当位置</h2>
       <ul class="rules">
@@ -176,6 +177,16 @@ function drawArena() {
   }
   // ボス（中央）
   s += `<circle r="1.6" fill="#c9d4ff" fill-opacity=".25" stroke="#c9d4ff" stroke-width=".2"/><text y=".55" font-size="1.3" text-anchor="middle" fill="#fff">ボス</text>`;
+  // 行く場所のガイド（答える前）：散開の担当位置すべてを〇で出す（どれが自分かは出さない）
+  if (!answer && $('guide').checked) {
+    const seen = [], sp = spotsFor(deal);
+    for (const r of ROLES) for (const p of [sp[r].pos, sp[r].alt]) {
+      // 頭割りと、そこに合流する赤エアロ（1.8ヤルム差）は1つの〇にまとめる
+      if (!p || seen.some(q => Math.hypot(p[0] - q[0], p[1] - q[1]) < 2.5)) continue;
+      seen.push(p);
+      s += `<circle cx="${p[0]}" cy="${p[1]}" r="${TOL}" fill="rgba(255,255,255,.12)" stroke="#fff" stroke-width=".22" stroke-dasharray=".7 .45"/>`;
+    }
+  }
   if (answer) {
     const sp = spotsFor(deal);
     // 正解の担当位置（同じ場所の人はまとめる）
@@ -237,6 +248,8 @@ $('roles').addEventListener('click', e => {
   newDeal();
 });
 $('next').addEventListener('click', newDeal);
+$('guide').addEventListener('change', () => { try { localStorage.setItem('ct-guide', $('guide').checked ? '1' : '0'); } catch (e) {} drawArena(); });
+try { if (localStorage.getItem('ct-guide') === '0') $('guide').checked = false; } catch (e) {}
 $('reset').addEventListener('click', () => { ok = 0; total = 0; try { localStorage.removeItem('ct-score'); } catch (e) {} render(); });
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && answer) { e.preventDefault(); newDeal(); } });
 newDeal();
