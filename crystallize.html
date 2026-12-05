@@ -278,8 +278,11 @@ function drawArena() {
   const ans = answers[stage], cs = circlesAt(deal, stage);
   // 行く場所のガイド（答える前）：その段階の担当位置すべてを〇で出す（どれが自分かは出さない）
   if (!ans && $('guide').checked) {
-    for (const c of cs)
-      s += `<circle cx="${c.x}" cy="${c.y}" r="${TOL}" fill="rgba(255,255,255,.12)" stroke="#fff" stroke-width=".22" stroke-dasharray=".7 .45"/>`;
+    // エラプションの〇は東西の両側に出す（どちらが正解かはガイドで分からないように）
+    const gs = cs.map(c => [c.x, c.y]);
+    for (const c of cs) if (c.rs.some(r => deal[r].id === 'be')) gs.push([-c.x, c.y]);
+    for (const [x, y] of gs)
+      s += `<circle cx="${x}" cy="${y}" r="${TOL}" fill="rgba(255,255,255,.12)" stroke="#fff" stroke-width=".22" stroke-dasharray=".7 .45"/>`;
   }
   if (ans) {
     for (const g of cs) {
