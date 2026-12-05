@@ -49,7 +49,7 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
 <body>
 <header>
   <h1>時間結晶 最初の散開テスト</h1>
-  <p class="sub">ロールを選び、配られたデバフを見て、最初の散開（聖竜気・ダークウォタガの解決）で立つ場所を床でクリック。</p>
+  <p class="sub">ロールを選び、配られたデバフを見て、①黄の砂時計の爆発を避ける位置、②頭割り（ダークウォタガ）・聖竜気の位置を床でクリック。</p>
 </header>
 <div class="roles" id="roles" role="group" aria-label="ロール"></div>
 <main>
@@ -60,7 +60,7 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
     <div class="card">
       <h2 id="meTitle">あなたのデバフ</h2>
       <div class="chips" id="myDebuffs"></div>
-      <p class="hint" id="prompt">砂時計の線（黄＝ヘイスト、紫＝スロウ）を見て、床をクリック（タップ）して立ち位置を決めてください。</p>
+      <p class="hint" id="prompt"></p>
     </div>
     <div class="card" id="resultCard" hidden>
       <p class="verdict" id="verdict"></p>
@@ -75,15 +75,16 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
       <div class="row"><span class="score" id="score">0 / 0</span><button class="btn" id="reset">成績リセット</button></div>
       <label class="opt"><input type="checkbox" id="guide" checked>行く場所の候補を〇で表示する</label>
       <label class="opt"><input type="checkbox" id="strict" checked>ペアの左右も判定する（優先 H1→MT→ST→D1→D2→D3→D4→H2、上の人が西側）</label>
-      <h2 style="margin-top:6px">担当位置</h2>
+      <h2 style="margin-top:6px">担当位置（② 頭割り・聖竜気）</h2>
       <ul class="rules">
+        <li>① 黄の砂時計（北と南）が最初に爆発。範囲は床に描かれた砂時計中心の円。範囲の外の、② の場所に一番近いところで待つ</li>
         <li>砂時計は6個。<b style="color:#e0b400">黄（ヘイスト）</b>は北と南で固定、<b style="color:#b56bff">紫（スロウ）</b>は北東と南西か、北西と南東</li>
         <li><b style="color:var(--red)">赤短（爪17秒）＋ブリザガ</b>：東・西</li>
         <li><b style="color:var(--red)">赤長（爪40秒）＋エアロガ</b>：南東・南西（南の紫の砂時計側の人は頭割りに合流）</li>
         <li><b style="color:var(--blue)">青＋エラプション</b>：北の紫の砂時計側に1人</li>
         <li><b style="color:var(--blue)">青＋ホーリー・ブリザガ・ウォタガ</b>：南の紫の砂時計側で頭割り（4人）</li>
       </ul>
-      <p class="hint">位置は野良クリアログ25件（miss-analyzer の学習データ、紫が北東・南西の回）の中央値で、紫が北西・南東なら東西を反転。床とマーカーは竜詩シミュレーター（arena.js）と同じ配置（マーカーは中心から10ヤルム）、砂時計は中心から11ヤルム（ログの黄の砂時計の座標）。判定は担当位置から 2.5ヤルム以内。同じデバフの2人は、優先順位が上の人が西側（チェックを外すとどちらでも正解）。</p>
+      <p class="hint">位置は野良クリアログ25件（miss-analyzer の学習データ、紫が北東・南西の回）の中央値で、紫が北西・南東なら東西を反転。床とマーカーは竜詩シミュレーター（arena.js）と同じ配置（マーカーは中心から10ヤルム）。砂時計は床の円の中心（中心から12.3ヤルム）、黄の爆発の範囲は床の円（半径13.4ヤルム）とみなしています。判定は〇（半径2.5ヤルム）の中。①と②の両方が正解で1問正解。同じデバフの2人は、優先順位が上の人が西側（チェックを外すとどちらでも正解）。</p>
     </div>
   </section>
 </main>
@@ -93,6 +94,22 @@ const ROLES = ['MT','ST','H1','H2','D1','D2','D3','D4'];
 const RTYPE = r => r[0] === 'D' ? 'D' : (r[0] === 'H' ? 'H' : 'T');
 const PRIO = ['H1','MT','ST','D1','D2','D3','D4','H2'];
 const R = 20, TOL = 2.5;
+// 砂時計：床に描かれた6つの円の中心（floor.png から測定：中心から12.3ヤルム、円の半径13.4ヤルム）。
+// 黄（ヘイスト）の砂時計の爆発の範囲は、この床の円と同じとみなす
+const HG_D = 12.3, AOE = 13.4, YELLOW = [[0, -HG_D], [0, HG_D]];
+const inYellow = p => YELLOW.some(c => Math.hypot(p[0] - c[0], p[1] - c[1]) < AOE);
+// ① の待機位置：② の担当位置に一番近い、黄の範囲の外（縁から1ヤルム）でフィールドの内側（半径19.5）の点
+function waitPoint(t) {
+  const safe = q => YELLOW.every(c => Math.hypot(q[0] - c[0], q[1] - c[1]) >= AOE + 1) && Math.hypot(q[0], q[1]) <= 19.5;
+  if (safe(t)) return [t[0], t[1]];
+  let best = null, bd = Infinity;
+  for (let x = -19.5; x <= 19.5; x += .25) for (let y = -19.5; y <= 19.5; y += .25) {
+    if (!safe([x, y])) continue;
+    const d = Math.hypot(x - t[0], y - t[1]);
+    if (d < bd) { bd = d; best = [x, y]; }
+  }
+  return best;
+}
 // 種類：dragon（r17 / r40 / b）, spell, 担当位置の候補（[西側, 東側] の順。1つなら固定）
 const KINDS = [
   { id:'rs', dragon:'爪', sec:17, col:'r', spell:'ダークブリザガ', ss:14, spots:[[-12,0],[12,0]] },
@@ -106,7 +123,7 @@ const KINDS = [
 ];
 const $ = id => document.getElementById(id);
 const svg = $('arena');
-let me = 'MT', deal = null, answer = null, ok = 0, total = 0;
+let me = 'MT', deal = null, stage = 1, answers = {}, ok = 0, total = 0;
 try { me = localStorage.getItem('ct-role') || 'MT'; const s = JSON.parse(localStorage.getItem('ct-score') || '[0,0]'); ok = s[0]; total = s[1]; } catch (e) {}
 
 $('roles').innerHTML = ROLES.map(r => `<button class="${RTYPE(r)}" data-r="${r}" aria-pressed="${r === me}">${r}</button>`).join('');
@@ -149,13 +166,36 @@ function circles(d) {
   for (const c of cs) { c.x = c.pts.reduce((a, q) => a + q[0], 0) / c.pts.length; c.y = c.pts.reduce((a, q) => a + q[1], 0) / c.pts.length; }
   return cs;
 }
+// ①（黄の砂時計の爆発）の〇：② の〇から、黄の範囲の外の一番近い点へ。近いものはまとめる
+function circlesAt(d, stage) {
+  const cs = circles(d);
+  if (stage === 2) return cs;
+  const out = [];
+  for (const c of cs) {
+    const w = waitPoint([c.x, c.y]);
+    const near = out.find(o => Math.hypot(o.x - w[0], o.y - w[1]) < TOL);
+    const name = (inYellow([c.x, c.y]) ? '黄の範囲の外で待機（' + c.name + 'の手前）' : c.name + '（そのまま）');
+    if (near) { near.rs.push(...c.rs); continue; }
+    out.push({ x: w[0], y: w[1], rs: c.rs.slice(), name });
+  }
+  return out;
+}
 
 function newDeal() {
   const ks = shuffle(KINDS.slice());
   deal = { purple: Math.random() < .5 ? 'NE' : 'NW' }; ROLES.forEach((r, i) => deal[r] = ks[i]);
-  answer = null;
+  stage = 1; answers = {};
+  showStage();
+}
+
+const PROMPTS = {
+  1: '① 黄（ヘイスト）の砂時計が北と南で最初に爆発します（オレンジの範囲）。範囲の外で待つ位置をクリックしてください。',
+  2: '② 黄の爆発のあと、頭割り（ダークウォタガ）と聖竜気のときに立つ位置をクリックしてください。',
+};
+function showStage() {
   $('resultCard').hidden = true;
   $('prompt').hidden = false;
+  $('prompt').textContent = PROMPTS[stage];
   render();
 }
 
@@ -177,11 +217,14 @@ function drawArena() {
   // 砂時計（6個・時計の12/2/4/6/8/10時）。黄＝ヘイスト（12時と6時で固定）、紫＝スロウ（2時と8時か、4時と10時）
   const purpleAt = deal.purple === 'NE' ? [60, 240] : [120, 300];
   for (const a of [0, 60, 120, 180, 240, 300]) {
-    const t = a * Math.PI / 180, hx = Math.sin(t) * 11, hy = -Math.cos(t) * 11;
+    const t = a * Math.PI / 180, hx = Math.sin(t) * HG_D, hy = -Math.cos(t) * HG_D;
     const c = a % 180 === 0 ? '#ffd84a' : purpleAt.includes(a) ? '#b56bff' : null;
     if (c) s += `<line x1="0" y1="0" x2="${hx}" y2="${hy}" stroke="${c}" stroke-width=".35" stroke-opacity=".85"/>`;
     s += `<g transform="translate(${hx} ${hy})"><path d="M-.8 -1.1H.8L0 0L.8 1.1H-.8L0 0Z" fill="${c || '#9aa6c0'}" fill-opacity="${c ? .9 : .5}" stroke="#000" stroke-width=".12"/></g>`;
   }
+  // ① の間は黄の砂時計の爆発の範囲を予兆として出す
+  if (stage === 1) for (const [x, y] of YELLOW)
+    s += `<circle cx="${x}" cy="${y}" r="${AOE}" fill="rgba(255,140,40,.28)" stroke="#ff9a3c" stroke-width=".25"/>`;
   // フィールドマーカー：arena.js と同じく中心から10ヤルムの円上。A北 B東 C南 D西、1北東 2南東 3南西 4北西
   const wm = [['A',0,'#e11d48'],['B',90,'#eab308'],['C',180,'#3b82f6'],['D',270,'#a855f7'],['1',45,'#e11d48'],['2',135,'#eab308'],['3',225,'#3b82f6'],['4',315,'#a855f7']];
   for (const [n, deg, c] of wm) {
@@ -192,13 +235,16 @@ function drawArena() {
   }
   // ボス（中央）
   s += `<circle r="1.6" fill="#c9d4ff" fill-opacity=".25" stroke="#c9d4ff" stroke-width=".2"/><text y=".55" font-size="1.3" text-anchor="middle" fill="#fff">ボス</text>`;
-  // 行く場所のガイド（答える前）：散開の担当位置すべてを〇で出す（どれが自分かは出さない）
-  if (!answer && $('guide').checked) {
-    for (const c of circles(deal))
+  // ② の間は ① で立った場所を薄く出す
+  if (stage === 2 && answers[1]) { const [x, y] = answers[1].p; s += `<circle cx="${x}" cy="${y}" r=".7" fill="#fff" fill-opacity=".45"/>`; }
+  const ans = answers[stage], cs = circlesAt(deal, stage);
+  // 行く場所のガイド（答える前）：その段階の担当位置すべてを〇で出す（どれが自分かは出さない）
+  if (!ans && $('guide').checked) {
+    for (const c of cs)
       s += `<circle cx="${c.x}" cy="${c.y}" r="${TOL}" fill="rgba(255,255,255,.12)" stroke="#fff" stroke-width=".22" stroke-dasharray=".7 .45"/>`;
   }
-  if (answer) {
-    for (const g of circles(deal)) {
+  if (ans) {
+    for (const g of cs) {
       const x = g.x, y = g.y, mine = g.rs.includes(me);
       s += `<circle class="pop" cx="${x}" cy="${y}" r="${TOL}" fill="${mine ? 'rgba(61,220,132,.3)' : 'rgba(255,255,255,.1)'}" stroke="${mine ? '#3ddc84' : '#ffffffaa'}" stroke-width="${mine ? .35 : .22}" stroke-dasharray="${mine ? '' : '.6 .4'}"/>`;
       g.rs.forEach((r, i) => {
@@ -207,43 +253,47 @@ function drawArena() {
               <text x="${ox}" y="${oy + .42}" font-size="1.05" font-weight="800" text-anchor="middle" fill="#fff">${r}</text>`;
       });
     }
-    const [ax, ay] = answer.p;
-    s += `<g class="pop"><path d="M${ax - 1} ${ay - 1}L${ax + 1} ${ay + 1}M${ax + 1} ${ay - 1}L${ax - 1} ${ay + 1}" stroke="${answer.ok ? '#3ddc84' : '#ff9a3c'}" stroke-width=".55" stroke-linecap="round"/></g>`;
+    const [ax, ay] = ans.p;
+    s += `<g class="pop"><path d="M${ax - 1} ${ay - 1}L${ax + 1} ${ay + 1}M${ax + 1} ${ay - 1}L${ax - 1} ${ay + 1}" stroke="${ans.ok ? '#3ddc84' : '#ff9a3c'}" stroke-width=".55" stroke-linecap="round"/></g>`;
   }
   svg.innerHTML = s;
 }
 
 function judge(p) {
   const sp = spotsFor(deal)[me], strict = $('strict').checked, k = deal[me];
-  const cs = circles(deal), dist = c => Math.hypot(p[0] - c.x, p[1] - c.y);
+  const cs = circlesAt(deal, stage), dist = c => Math.hypot(p[0] - c.x, p[1] - c.y);
   const mate = ROLES.find(o => o !== me && deal[o].id === k.id);
   const own = cs.find(c => c.rs.includes(me)), alt = sp.alt ? cs.find(c => c.rs.includes(mate)) : null;
   const hit = cs.filter(c => dist(c) <= TOL).sort((a, b) => dist(a) - dist(b))[0] || null;
-  const good = !!hit && (hit === own || (!strict && hit === alt));
-  answer = { p, ok: good };
-  total++; if (good) ok++;
-  try { localStorage.setItem('ct-score', JSON.stringify([ok, total])); } catch (e) {}
-  $('verdict').textContent = good ? '正解' : 'ミス';
+  const burned = stage === 1 && inYellow(p);
+  const good = !burned && !!hit && (hit === own || (!strict && hit === alt));
+  answers[stage] = { p, ok: good };
+  const last = stage === 2;
+  if (last) { total++; if (answers[1].ok && good) ok++; try { localStorage.setItem('ct-score', JSON.stringify([ok, total])); } catch (e) {} }
+  $('verdict').textContent = (stage === 1 ? '① ' : '② ') + (good ? '正解' : 'ミス');
   $('verdict').className = 'verdict ' + (good ? 'ok' : 'ng');
-  const target = alt && !strict ? `${own.name} か ${alt.name}（ペアと左右で分ける）` : own.name;
+  const target = alt && !strict && alt !== own ? `${own.name} か ${alt.name}（ペアと左右で分ける）` : own.name;
   const used = good ? hit : own;
   let why = `${k.col === 'r' ? '赤' : '青'}（聖竜の${k.dragon}${k.sec}秒）＋${k.spell} → ${target}。`;
-  if (good) why += ` 〇の中心からのずれ ${dist(hit).toFixed(1)} ヤルム。`;
+  if (burned) why += ' 黄の砂時計の爆発の範囲に入っていました。';
+  else if (good) why += ` 〇の中心からのずれ ${dist(hit).toFixed(1)} ヤルム。`;
   else if (hit) why += ` 入ったのは ${hit.name} の〇（${hit.rs.join('・')} の場所）でした。`;
   else why += ` どの〇にも入っていませんでした（自分の〇の中心から ${dist(own).toFixed(1)} ヤルム）。`;
   why += ` 紫（スロウ）の砂時計は${deal.purple === 'NE' ? '北東と南西' : '北西と南東'}。`;
-  if (k.id === 'rl' && used.name.includes('頭割り')) why += ' 紫の砂時計側の赤エアロは、青3人の頭割りに一緒に入ります（4人）。';
-  if (k.id === 'bw') why += ' あなたのウォタガに、南の紫の砂時計側の4人が入ります。';
+  if (stage === 2 && k.id === 'rl' && used.name.includes('頭割り')) why += ' 紫の砂時計側の赤エアロは、青3人の頭割りに一緒に入ります（4人）。';
+  if (stage === 2 && k.id === 'bw') why += ' あなたのウォタガに、南の紫の砂時計側の4人が入ります。';
   if (strict && sp.alt) why += ` ペアの相手より優先順位が${sp.pos[0] < 0 ? '上なので西側' : '下なので東側'}。`;
   $('why').textContent = why;
+  $('next').textContent = last ? '次の問題（Enter）' : '② 頭割り・聖竜気へ（Enter）';
   $('resultCard').hidden = false;
   $('prompt').hidden = true;
   render();
   $('next').focus({ preventScroll: true });
 }
+function advance() { if (stage === 1) { stage = 2; showStage(); } else newDeal(); }
 
 svg.addEventListener('click', e => {
-  if (answer) return;
+  if (answers[stage]) return;
   const m = svg.getScreenCTM().inverse(), pt = new DOMPoint(e.clientX, e.clientY).matrixTransform(m);
   if (Math.hypot(pt.x, pt.y) > R + TOL) return;
   judge([pt.x, pt.y]);
@@ -255,11 +305,11 @@ $('roles').addEventListener('click', e => {
   document.querySelectorAll('#roles button').forEach(x => x.setAttribute('aria-pressed', x.dataset.r === me));
   newDeal();
 });
-$('next').addEventListener('click', newDeal);
+$('next').addEventListener('click', advance);
 $('guide').addEventListener('change', () => { try { localStorage.setItem('ct-guide', $('guide').checked ? '1' : '0'); } catch (e) {} drawArena(); });
 try { if (localStorage.getItem('ct-guide') === '0') $('guide').checked = false; } catch (e) {}
 $('reset').addEventListener('click', () => { ok = 0; total = 0; try { localStorage.removeItem('ct-score'); } catch (e) {} render(); });
-document.addEventListener('keydown', e => { if (e.key === 'Enter' && answer) { e.preventDefault(); newDeal(); } });
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && answers[stage]) { e.preventDefault(); advance(); } });
 newDeal();
 }
 </script>
