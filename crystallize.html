@@ -254,7 +254,9 @@ function drawArena() {
       });
     }
     const [ax, ay] = ans.p;
-    s += `<g class="pop"><path d="M${ax - 1} ${ay - 1}L${ax + 1} ${ay + 1}M${ax + 1} ${ay - 1}L${ax - 1} ${ay + 1}" stroke="${ans.ok ? '#3ddc84' : '#ff9a3c'}" stroke-width=".55" stroke-linecap="round"/></g>`;
+    // 押した場所の印：正解は〇、ミスは×
+    s += ans.ok ? `<g class="pop"><circle cx="${ax}" cy="${ay}" r="1" fill="none" stroke="#3ddc84" stroke-width=".55"/></g>`
+                : `<g class="pop"><path d="M${ax - 1} ${ay - 1}L${ax + 1} ${ay + 1}M${ax + 1} ${ay - 1}L${ax - 1} ${ay + 1}" stroke="#ff9a3c" stroke-width=".55" stroke-linecap="round"/></g>`;
   }
   svg.innerHTML = s;
 }
