@@ -79,7 +79,6 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
     <div class="card">
       <h2>パーティのデバフ</h2>
       <div class="row" style="margin-bottom:8px">
-        <button class="btn sm" id="swapCols">列を入れ替え（竜 ⇔ ディレイスペル）</button>
         <button class="btn sm" id="orderStd">MT→D4 順</button>
         <button class="btn sm" id="orderPrio">優先順位順</button>
       </div>
@@ -220,12 +219,13 @@ const icon = (g) => `<img src="icons/${ICON_FILE[g]}.png" alt="" width="48" heig
 const dragonIcon = k => `<span class="di">${icon(k.col === 'r' ? 'claw' : 'fang', k.col)}<b>${k.sec}</b><span>${k.col === 'r' ? '赤 聖竜の爪' : '青 聖竜の牙'}</span></span>`;
 const spellIcon = k => `<span class="di">${icon(k.spell, 's')}<b>${k.ss}</b><span>${k.spell}</span></span>`;
 // 表示の好み（列の順・行の順）。このブラウザに残す
-let spellFirst = true, rowOrder = ROLES.slice();
+const spellFirst = true;   // 列はディレイスペル → 竜の順で固定
+let rowOrder = ROLES.slice();
 try {
   const v = JSON.parse(localStorage.getItem('ct-view') || 'null');
-  if (v) { spellFirst = v.spellFirst !== false; if (Array.isArray(v.rows) && v.rows.length === 8 && ROLES.every(r => v.rows.includes(r))) rowOrder = v.rows; }
+  if (v) { if (Array.isArray(v.rows) && v.rows.length === 8 && ROLES.every(r => v.rows.includes(r))) rowOrder = v.rows; }
 } catch (e) {}
-const saveView = () => { try { localStorage.setItem('ct-view', JSON.stringify({ spellFirst, rows: rowOrder })); } catch (e) {} };
+const saveView = () => { try { localStorage.setItem('ct-view', JSON.stringify({ rows: rowOrder })); } catch (e) {} };
 // あなたのデバフ欄は、表の列の入れ替えに関係なく常にディレイスペルが先
 const chip = k => `<div class="icons">${spellIcon(k)}${dragonIcon(k)}</div>`;
 
@@ -351,7 +351,6 @@ $('party').addEventListener('click', e => {
   saveView(); render();
   $('party').querySelector(`button[data-i="${j}"][data-mv="${b.dataset.mv}"]`)?.focus();
 });
-$('swapCols').addEventListener('click', () => { spellFirst = !spellFirst; saveView(); render(); });
 $('orderStd').addEventListener('click', () => { rowOrder = ROLES.slice(); saveView(); render(); });
 $('orderPrio').addEventListener('click', () => { rowOrder = PRIO.slice(); saveView(); render(); });
 $('guide').addEventListener('change', () => { try { localStorage.setItem('ct-guide', $('guide').checked ? '1' : '0'); } catch (e) {} drawArena(); });
