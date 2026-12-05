@@ -75,7 +75,7 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
     </div>
     <div class="card">
       <h2>パーティのデバフ</h2>
-      <table><thead><tr><th>ロール</th><th>竜</th><th>ディレイスペル</th></tr></thead><tbody id="party"></tbody></table>
+      <table><thead><tr><th>ロール</th><th>ディレイスペル</th><th>竜</th></tr></thead><tbody id="party"></tbody></table>
     </div>
     <div class="card">
       <div class="row"><span class="score" id="score">0 / 0</span><button class="btn" id="reset">成績リセット</button></div>
@@ -218,7 +218,7 @@ function render() {
   $('meTitle').textContent = `あなた（${me}）のデバフ`;
   $('myDebuffs').innerHTML = chip(k);
   $('party').innerHTML = ROLES.map(r => { const d = deal[r];
-    return `<tr class="${r === me ? 'me' : ''}"><td><b>${r}</b></td><td style="color:var(--${d.col === 'r' ? 'red' : 'blue'})"><span class="di">${icon(d.col === 'r' ? 'claw' : 'fang', d.col)}<span><b>${d.col === 'r' ? '赤' : '青'}</b> ${d.dragon}${d.sec}</span></span></td><td><span class="di">${icon(d.spell, 's')}<span>${d.spell}</span></span></td></tr>`; }).join('');
+    return `<tr class="${r === me ? 'me' : ''}"><td><b>${r}</b></td><td><span class="di">${icon(d.spell, 's')}<span>${d.spell}</span></span></td><td style="color:var(--${d.col === 'r' ? 'red' : 'blue'})"><span class="di">${icon(d.col === 'r' ? 'claw' : 'fang', d.col)}<span><b>${d.col === 'r' ? '赤' : '青'}</b> ${d.dragon}${d.sec}</span></span></td></tr>`; }).join('');
   $('score').textContent = `正解 ${ok} / ${total}` + (total ? `（${Math.round(ok / total * 100)}%）` : '');
   drawArena();
 }
