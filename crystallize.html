@@ -33,9 +33,9 @@ button:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
 .chip small{font-weight:400;opacity:.8}
 .icons{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-start}
 .di{display:inline-flex;flex-direction:column;align-items:center;gap:2px;font-size:13px;line-height:1.2;text-align:center;max-width:7.5em}
-.di svg{width:44px;height:52px;filter:drop-shadow(0 1px 2px #0008)}
+.di img{width:42px;height:56px}
 .di b{font-size:15px}
-td .di svg{width:26px;height:31px}td .di{flex-direction:row;gap:6px;max-width:none}
+td .di img{width:24px;height:32px}td .di{flex-direction:row;gap:6px;max-width:none}
 td .dis{display:flex;gap:10px;align-items:center}
 table{width:100%;border-collapse:collapse;font-size:14px}
 td,th{padding:5px 6px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
@@ -205,23 +205,9 @@ function showStage() {
   render();
 }
 
-// デバフアイコン（ゲームの画像ではなく、ここで描いたオリジナルの図）
-const GLYPH = {
-  claw: '<path d="M8 30C12 22 14 14 13 6M15 31C19 23 21 15 20 7M22 31C26 24 27 16 26 9" stroke="#fff" stroke-width="2.6" stroke-linecap="round" fill="none"/>',
-  fang: '<path d="M9 9H27C27 17 23 22 18 33C13 22 9 17 9 9Z" fill="#fff"/><path d="M14 11V18M22 11V18" stroke="#4fa3ff" stroke-width="1.6" stroke-linecap="round"/>',
-  'ダークブリザガ': '<g stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M18 7V31M8 13L28 25M8 25L28 13"/><path d="M15 9L18 12L21 9M15 29L18 26L21 29" fill="none"/></g>',
-  'ダークエアロガ': '<path d="M7 14H22C26 14 27 9 23 8M7 20H27C31 20 31 26 27 26M9 26H19" stroke="#fff" stroke-width="2.4" stroke-linecap="round" fill="none"/>',
-  'ダークエラプション': '<path d="M18 6L21 15L30 12L24 19L31 25L21 23L18 32L15 23L5 25L12 19L6 12L15 15Z" fill="#fff"/>',
-  'ダークホーリー': '<path d="M18 6V32M10 14H26" stroke="#fff" stroke-width="3" stroke-linecap="round"/><circle cx="18" cy="14" r="4" fill="none" stroke="#fff" stroke-width="1.6"/>',
-  'ダークウォタガ': '<path d="M18 6C23 14 27 19 27 23A9 9 0 0 1 9 23C9 19 13 14 18 6Z" fill="#fff"/>',
-};
-const BG = { r: ['#ff6b6b', '#8a1020'], b: ['#5fb0ff', '#123c8a'], s: ['#8a6bd8', '#2a1650'] };
-let iconSeq = 0;
-function icon(g, col) {
-  const id = 'ig' + (iconSeq++), [a, b] = BG[col];
-  return `<svg viewBox="0 0 36 42" aria-hidden="true"><defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${a}"/><stop offset="1" stop-color="${b}"/></linearGradient></defs>
-    <path d="M3 4Q3 1 6 1H30Q33 1 33 4V32Q33 35 30 36L18 41L6 36Q3 35 3 32Z" fill="url(#${id})" stroke="#f5e6b0" stroke-width="1.4"/>${GLYPH[g]}</svg>`;
-}
+// デバフアイコン：ゲームのステータスアイコン（v2.xivapi.com から取得して icons/ に置いたもの）
+const ICON_FILE = { claw: 'claw', fang: 'fang', 'ダークブリザガ': 'blizzard', 'ダークエアロガ': 'aero', 'ダークエラプション': 'eruption', 'ダークホーリー': 'holy', 'ダークウォタガ': 'water' };
+const icon = (g) => `<img src="icons/${ICON_FILE[g]}.png" alt="" width="48" height="64">`;
 const dragonIcon = k => `<span class="di">${icon(k.col === 'r' ? 'claw' : 'fang', k.col)}<b>${k.sec}</b><span>${k.col === 'r' ? '赤 聖竜の爪' : '青 聖竜の牙'}</span></span>`;
 const spellIcon = k => `<span class="di">${icon(k.spell, 's')}<b>${k.ss}</b><span>${k.spell}</span></span>`;
 const chip = k => `<div class="icons">${dragonIcon(k)}${spellIcon(k)}</div>`;
