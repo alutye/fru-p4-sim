@@ -37,6 +37,9 @@ button:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
 .di b{font-size:15px}
 td .di img{width:24px;height:32px}td .di{flex-direction:row;gap:6px;max-width:none}
 td .dis{display:flex;gap:10px;align-items:center}
+.btn.sm{min-height:36px;font-size:14px;padding:0 10px}
+.mv{display:inline-flex;gap:2px}.mv button{width:30px;height:30px;padding:0;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer;font-size:12px}
+.mv button:disabled{opacity:.3;cursor:default}
 table{width:100%;border-collapse:collapse;font-size:14px}
 td,th{padding:5px 6px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
 tr.me td{background:color-mix(in srgb,var(--gold) 18%,transparent)}
@@ -75,7 +78,13 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
     </div>
     <div class="card">
       <h2>パーティのデバフ</h2>
-      <table><thead><tr><th>ロール</th><th>ディレイスペル</th><th>竜</th></tr></thead><tbody id="party"></tbody></table>
+      <div class="row" style="margin-bottom:8px">
+        <button class="btn sm" id="swapCols">列を入れ替え（竜 ⇔ ディレイスペル）</button>
+        <button class="btn sm" id="orderStd">MT→D4 順</button>
+        <button class="btn sm" id="orderPrio">優先順位順</button>
+      </div>
+      <table><thead id="partyHead"></thead><tbody id="party"></tbody></table>
+      <p class="hint">▲▼ で行を好きな順に並べ替えられます。並びはこのブラウザに残ります。</p>
     </div>
     <div class="card">
       <div class="row"><span class="score" id="score">0 / 0</span><button class="btn" id="reset">成績リセット</button></div>
@@ -210,15 +219,25 @@ const ICON_FILE = { claw: 'claw', fang: 'fang', 'ダークブリザガ': 'blizza
 const icon = (g) => `<img src="icons/${ICON_FILE[g]}.png" alt="" width="48" height="64">`;
 const dragonIcon = k => `<span class="di">${icon(k.col === 'r' ? 'claw' : 'fang', k.col)}<b>${k.sec}</b><span>${k.col === 'r' ? '赤 聖竜の爪' : '青 聖竜の牙'}</span></span>`;
 const spellIcon = k => `<span class="di">${icon(k.spell, 's')}<b>${k.ss}</b><span>${k.spell}</span></span>`;
-const chip = k => `<div class="icons">${dragonIcon(k)}${spellIcon(k)}</div>`;
+// 表示の好み（列の順・行の順）。このブラウザに残す
+let spellFirst = true, rowOrder = ROLES.slice();
+try {
+  const v = JSON.parse(localStorage.getItem('ct-view') || 'null');
+  if (v) { spellFirst = v.spellFirst !== false; if (Array.isArray(v.rows) && v.rows.length === 8 && ROLES.every(r => v.rows.includes(r))) rowOrder = v.rows; }
+} catch (e) {}
+const saveView = () => { try { localStorage.setItem('ct-view', JSON.stringify({ spellFirst, rows: rowOrder })); } catch (e) {} };
+const chip = k => `<div class="icons">${spellFirst ? spellIcon(k) + dragonIcon(k) : dragonIcon(k) + spellIcon(k)}</div>`;
 
 
 function render() {
   const k = deal[me];
   $('meTitle').textContent = `あなた（${me}）のデバフ`;
   $('myDebuffs').innerHTML = chip(k);
-  $('party').innerHTML = ROLES.map(r => { const d = deal[r];
-    return `<tr class="${r === me ? 'me' : ''}"><td><b>${r}</b></td><td><span class="di">${icon(d.spell, 's')}<span>${d.spell}</span></span></td><td style="color:var(--${d.col === 'r' ? 'red' : 'blue'})"><span class="di">${icon(d.col === 'r' ? 'claw' : 'fang', d.col)}<span><b>${d.col === 'r' ? '赤' : '青'}</b> ${d.dragon}${d.sec}</span></span></td></tr>`; }).join('');
+  $('partyHead').innerHTML = `<tr><th>ロール</th>${spellFirst ? '<th>ディレイスペル</th><th>竜</th>' : '<th>竜</th><th>ディレイスペル</th>'}<th></th></tr>`;
+  $('party').innerHTML = rowOrder.map((r, i) => { const d = deal[r];
+    const sp = `<td><span class="di">${icon(d.spell, 's')}<span>${d.spell}</span></span></td>`;
+    const dr = `<td style="color:var(--${d.col === 'r' ? 'red' : 'blue'})"><span class="di">${icon(d.col === 'r' ? 'claw' : 'fang', d.col)}<span><b>${d.col === 'r' ? '赤' : '青'}</b> ${d.dragon}${d.sec}</span></span></td>`;
+    return `<tr class="${r === me ? 'me' : ''}"><td><b>${r}</b></td>${spellFirst ? sp + dr : dr + sp}<td><span class="mv"><button data-mv="-1" data-i="${i}" aria-label="${r}を上へ" ${i === 0 ? 'disabled' : ''}>▲</button><button data-mv="1" data-i="${i}" aria-label="${r}を下へ" ${i === 7 ? 'disabled' : ''}>▼</button></span></td></tr>`; }).join('');
   $('score').textContent = `正解 ${ok} / ${total}` + (total ? `（${Math.round(ok / total * 100)}%）` : '');
   drawArena();
 }
@@ -323,6 +342,17 @@ $('roles').addEventListener('click', e => {
   newDeal();
 });
 $('next').addEventListener('click', advance);
+$('party').addEventListener('click', e => {
+  const b = e.target.closest('button[data-mv]'); if (!b) return;
+  const i = +b.dataset.i, j = i + +b.dataset.mv;
+  if (j < 0 || j > 7) return;
+  [rowOrder[i], rowOrder[j]] = [rowOrder[j], rowOrder[i]];
+  saveView(); render();
+  $('party').querySelector(`button[data-i="${j}"][data-mv="${b.dataset.mv}"]`)?.focus();
+});
+$('swapCols').addEventListener('click', () => { spellFirst = !spellFirst; saveView(); render(); });
+$('orderStd').addEventListener('click', () => { rowOrder = ROLES.slice(); saveView(); render(); });
+$('orderPrio').addEventListener('click', () => { rowOrder = PRIO.slice(); saveView(); render(); });
 $('guide').addEventListener('change', () => { try { localStorage.setItem('ct-guide', $('guide').checked ? '1' : '0'); } catch (e) {} drawArena(); });
 try { if (localStorage.getItem('ct-guide') === '0') $('guide').checked = false; } catch (e) {}
 $('reset').addEventListener('click', () => { ok = 0; total = 0; try { localStorage.removeItem('ct-score'); } catch (e) {} render(); });
