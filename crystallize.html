@@ -73,7 +73,7 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
     </div>
     <div class="card">
       <div class="row"><span class="score" id="score">0 / 0</span><button class="btn" id="reset">成績リセット</button></div>
-      <label class="opt"><input type="checkbox" id="strict">ペアの左右も判定する（優先 H1→H2→MT→ST→D1→D2→D3→D4、上の人が西側）</label>
+      <label class="opt"><input type="checkbox" id="strict" checked>ペアの左右も判定する（優先 H1→MT→ST→D1→D2→D3→D4→H2、上の人が西側）</label>
       <h2 style="margin-top:6px">担当位置</h2>
       <ul class="rules">
         <li>砂時計は6個。<b style="color:#e0b400">黄（ヘイスト）</b>は北と南で固定、<b style="color:#b56bff">紫（スロウ）</b>は北東と南西か、北西と南東</li>
@@ -82,7 +82,7 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
         <li><b style="color:var(--blue)">青＋エラプション</b>：北の紫の砂時計側に1人</li>
         <li><b style="color:var(--blue)">青＋ホーリー・ブリザガ・ウォタガ</b>：南の紫の砂時計側で頭割り（4人）</li>
       </ul>
-      <p class="hint">位置は野良クリアログ25件（miss-analyzer の学習データ、紫が北東・南西の回）の中央値で、紫が北西・南東なら東西を反転。床とマーカーは竜詩シミュレーター（arena.js）と同じ配置（マーカーは中心から10ヤルム）、砂時計は中心から11ヤルム（ログの黄の砂時計の座標）。判定は担当位置から 2.5ヤルム以内。左右のペアの決め方はクリアログから読めないため、既定ではどちらでも正解にしています。</p>
+      <p class="hint">位置は野良クリアログ25件（miss-analyzer の学習データ、紫が北東・南西の回）の中央値で、紫が北西・南東なら東西を反転。床とマーカーは竜詩シミュレーター（arena.js）と同じ配置（マーカーは中心から10ヤルム）、砂時計は中心から11ヤルム（ログの黄の砂時計の座標）。判定は担当位置から 2.5ヤルム以内。同じデバフの2人は、優先順位が上の人が西側（チェックを外すとどちらでも正解）。</p>
     </div>
   </section>
 </main>
@@ -90,7 +90,7 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
 {
 const ROLES = ['MT','ST','H1','H2','D1','D2','D3','D4'];
 const RTYPE = r => r[0] === 'D' ? 'D' : (r[0] === 'H' ? 'H' : 'T');
-const PRIO = ['H1','H2','MT','ST','D1','D2','D3','D4'];
+const PRIO = ['H1','MT','ST','D1','D2','D3','D4','H2'];
 const R = 20, TOL = 2.5;
 // 種類：dragon（r17 / r40 / b）, spell, 担当位置の候補（[西側, 東側] の順。1つなら固定）
 const KINDS = [
