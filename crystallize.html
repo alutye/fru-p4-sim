@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>時間結晶 最初の散開テスト</title>
+<style>
+/* VOICE: 練習用の道具。短く、正誤がすぐわかる
+   IDEA: 戦闘中のフィールドマーカーつき床。自分のデバフを見てクリックで立つ
+   PICTURE: 大きな円形の床（A〜D・1〜4のマーカー）、答え合わせで8人の担当位置が出る
+   COLOUR and TYPE: 夜の床（深い藍）、爪=赤・牙=青、正解=緑、ミス=橙。M PLUS 1p
+   LAYOUT: 上にロール選択、左に床、右にデバフと結果。600px以下は縦積み */
+:root{color-scheme:dark;--bg:#0d1220;--panel:#151c2e;--line:#2a3550;--ink:#e8ecf5;--mute:#9aa6c0;--red:#ff5a5a;--blue:#4fa3ff;--ok:#3ddc84;--ng:#ff9a3c;--gold:#f2c94c}
+:root[data-theme=light]{color-scheme:light;--bg:#eef1f7;--panel:#fff;--line:#cdd5e5;--ink:#141a28;--mute:#55607a;--red:#d93434;--blue:#1f6fd6;--ok:#159a52;--ng:#d06a00;--gold:#a77d00}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "M PLUS 1p","Hiragino Sans","Noto Sans JP",sans-serif;overflow-x:clip}
+header{padding:20px max(4vw,16px) 6px}
+h1{font-size:clamp(24px,4vw,36px);line-height:1.1;margin:0 0 4px;text-wrap:balance}
+.sub{color:var(--mute);margin:0;font-size:14px}
+main{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:20px;padding:14px max(4vw,16px) 32px;max-width:1240px}
+.roles{display:flex;flex-wrap:wrap;gap:6px;padding:8px max(4vw,16px) 0}
+.roles button,.btn{min-height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font:inherit;font-weight:700;cursor:pointer}
+.roles button[aria-pressed=true]{background:var(--gold);color:#111;border-color:var(--gold)}
+.roles .T{border-bottom:3px solid #4f7bff}.roles .H{border-bottom:3px solid #3ddc84}.roles .D{border-bottom:3px solid #ff5a5a}
+button:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+.fig{position:relative;aspect-ratio:1;width:100%;max-width:620px}
+.fig svg{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:manipulation}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:14px}
+.card h2{font-size:17px;margin:0 0 8px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-weight:700;font-size:15px;border:2px solid currentColor}
+.chip.r{color:var(--red)}.chip.b{color:var(--blue)}.chip.s{color:var(--ink);border-color:var(--line)}
+.chip small{font-weight:400;opacity:.8}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{padding:5px 6px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+tr.me td{background:color-mix(in srgb,var(--gold) 18%,transparent)}
+.verdict{font-size:26px;font-weight:800;margin:0 0 4px}
+.verdict.ok{color:var(--ok)}.verdict.ng{color:var(--ng)}
+.hint{color:var(--mute);font-size:14px;margin:6px 0 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+label.opt{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--mute);min-height:44px}
+label.opt input{width:20px;height:20px}
+.score{font-size:14px;color:var(--mute)}
+ul.rules{margin:0;padding-left:1.2em;font-size:14px}
+@media(max-width:760px){main{grid-template-columns:minmax(0,1fr)}}
+@media(prefers-reduced-motion:no-preference){.pop{animation:pop .35s ease-out}@keyframes pop{from{opacity:0;transform:scale(.6)}}}
+</style>
+</head>
+<body>
+<header>
+  <h1>時間結晶 最初の散開テスト</h1>
+  <p class="sub">ロールを選び、配られたデバフを見て、最初の散開（聖竜気・ダークウォタガの解決）で立つ場所を床でクリック。</p>
+</header>
+<div class="roles" id="roles" role="group" aria-label="ロール"></div>
+<main>
+  <section>
+    <div class="fig"><svg id="arena" viewBox="-23 -23 46 46" aria-label="フィールド。クリックで立ち位置を決める"></svg></div>
+  </section>
+  <section>
+    <div class="card">
+      <h2 id="meTitle">あなたのデバフ</h2>
+      <div class="chips" id="myDebuffs"></div>
+      <p class="hint" id="prompt">床をクリック（タップ）して立ち位置を決めてください。</p>
+    </div>
+    <div class="card" id="resultCard" hidden>
+      <p class="verdict" id="verdict"></p>
+      <p class="hint" id="why" style="margin-top:0"></p>
+      <div class="row" style="margin-top:10px"><button class="btn" id="next">次の問題（Enter）</button></div>
+    </div>
+    <div class="card">
+      <h2>パーティのデバフ</h2>
+      <table><thead><tr><th>ロール</th><th>竜</th><th>ディレイスペル</th></tr></thead><tbody id="party"></tbody></table>
+    </div>
+    <div class="card">
+      <div class="row"><span class="score" id="score">0 / 0</span><button class="btn" id="reset">成績リセット</button></div>
+      <label class="opt"><input type="checkbox" id="strict">ペアの左右も判定する（優先 H1→H2→MT→ST→D1→D2→D3→D4、上の人が西側）</label>
+      <h2 style="margin-top:6px">担当位置</h2>
+      <ul class="rules">
+        <li><b style="color:var(--red)">赤短（爪17秒）＋ブリザガ</b>：東・西</li>
+        <li><b style="color:var(--red)">赤長（爪40秒）＋エアロガ</b>：南東・南西（南西は頭割りに合流）</li>
+        <li><b style="color:var(--blue)">青＋エラプション</b>：北東に1人</li>
+        <li><b style="color:var(--blue)">青＋ホーリー・ブリザガ・ウォタガ</b>：南西で頭割り（4人）</li>
+      </ul>
+      <p class="hint">位置は野良クリアログ25件（miss-analyzer の学習データ）の中央値。判定は担当位置から 2.5ヤルム以内。左右のペアの決め方はクリアログから読めないため、既定ではどちらでも正解にしています。</p>
+    </div>
+  </section>
+</main>
+<script>
+{
+const ROLES = ['MT','ST','H1','H2','D1','D2','D3','D4'];
+const RTYPE = r => r[0] === 'D' ? 'D' : (r[0] === 'H' ? 'H' : 'T');
+const PRIO = ['H1','H2','MT','ST','D1','D2','D3','D4'];
+const R = 20, TOL = 2.5;
+// 種類：dragon（r17 / r40 / b）, spell, 担当位置の候補（[西側, 東側] の順。1つなら固定）
+const KINDS = [
+  { id:'rs', dragon:'爪', sec:17, col:'r', spell:'ダークブリザガ', ss:14, spots:[[-12,0,'西'],[12,0,'東']] },
+  { id:'rs', dragon:'爪', sec:17, col:'r', spell:'ダークブリザガ', ss:14, spots:[[-12,0,'西'],[12,0,'東']] },
+  { id:'rl', dragon:'爪', sec:40, col:'r', spell:'ダークエアロガ', ss:14, spots:[[-9.7,16.9,'南西（頭割りに合流）'],[9.5,16.8,'南東']] },
+  { id:'rl', dragon:'爪', sec:40, col:'r', spell:'ダークエアロガ', ss:14, spots:[[-9.7,16.9,'南西（頭割りに合流）'],[9.5,16.8,'南東']] },
+  { id:'be', dragon:'牙', sec:40, col:'b', spell:'ダークエラプション', ss:14, spots:[[11.6,-15.5,'北東']] },
+  { id:'bh', dragon:'牙', sec:40, col:'b', spell:'ダークホーリー', ss:17, spots:[[-8.7,15.4,'南西（頭割り）']] },
+  { id:'bb', dragon:'牙', sec:40, col:'b', spell:'ダークブリザガ', ss:14, spots:[[-8.7,15.4,'南西（頭割り）']] },
+  { id:'bw', dragon:'牙', sec:40, col:'b', spell:'ダークウォタガ', ss:14, spots:[[-8.7,15.4,'南西（頭割り）']] },
+];
+const $ = id => document.getElementById(id);
+const svg = $('arena');
+let me = 'MT', deal = null, answer = null, ok = 0, total = 0;
+try { me = localStorage.getItem('ct-role') || 'MT'; const s = JSON.parse(localStorage.getItem('ct-score') || '[0,0]'); ok = s[0]; total = s[1]; } catch (e) {}
+
+$('roles').innerHTML = ROLES.map(r => `<button class="${RTYPE(r)}" data-r="${r}" aria-pressed="${r === me}">${r}</button>`).join('');
+
+function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+
+// 各人の担当位置。ペア（同じ id）は優先順位が上の人を西側に
+function spotsFor(d) {
+  const out = {};
+  for (const r of ROLES) {
+    const k = d[r];
+    if (k.spots.length === 1) { out[r] = { pos: k.spots[0], alt: null }; continue; }
+    const mate = ROLES.find(o => o !== r && d[o].id === k.id);
+    const west = PRIO.indexOf(r) < PRIO.indexOf(mate);
+    out[r] = { pos: k.spots[west ? 0 : 1], alt: k.spots[west ? 1 : 0] };
+  }
+  return out;
+}
+
+function newDeal() {
+  const ks = shuffle(KINDS.slice());
+  deal = {}; ROLES.forEach((r, i) => deal[r] = ks[i]);
+  answer = null;
+  $('resultCard').hidden = true;
+  $('prompt').hidden = false;
+  render();
+}
+
+const chip = k => `<span class="chip ${k.col}">${k.col === 'r' ? '赤' : '青'} 聖竜の${k.dragon} <small>${k.sec}秒</small></span><span class="chip s">${k.spell} <small>${k.ss}秒</small></span>`;
+
+function render() {
+  const k = deal[me];
+  $('meTitle').textContent = `あなた（${me}）のデバフ`;
+  $('myDebuffs').innerHTML = chip(k);
+  $('party').innerHTML = ROLES.map(r => { const d = deal[r];
+    return `<tr class="${r === me ? 'me' : ''}"><td><b>${r}</b></td><td style="color:var(--${d.col === 'r' ? 'red' : 'blue'})"><b>${d.col === 'r' ? '赤' : '青'}</b> ${d.dragon}${d.sec}</td><td>${d.spell}</td></tr>`; }).join('');
+  $('score').textContent = `正解 ${ok} / ${total}` + (total ? `（${Math.round(ok / total * 100)}%）` : '');
+  drawArena();
+}
+
+function drawArena() {
+  let s = `<defs><radialGradient id="fl" cx="50%" cy="45%" r="60%"><stop offset="0" stop-color="#2b3a63"/><stop offset="1" stop-color="#111829"/></radialGradient></defs>
+  <circle r="${R}" fill="url(#fl)" stroke="#6b7fb3" stroke-width=".35"/>
+  <circle r="${R * .5}" fill="none" stroke="#ffffff" stroke-opacity=".08" stroke-width=".15"/>
+  <path d="M0 -${R}V${R}M-${R} 0H${R}" stroke="#fff" stroke-opacity=".08" stroke-width=".15"/>`;
+  // フィールドマーカー：A北 B東 C南 D西、1北東 2南東 3南西 4北西
+  const wm = [['A',0,-1,'#e04848'],['B',1,0,'#e0c040'],['C',0,1,'#3a8ee0'],['D',-1,0,'#a050e0'],['1',.707,-.707,'#e04848'],['2',.707,.707,'#e0c040'],['3',-.707,.707,'#3a8ee0'],['4',-.707,-.707,'#a050e0']];
+  for (const [n, x, y, c] of wm) {
+    const px = x * (R - 1.6), py = y * (R - 1.6);
+    s += /\d/.test(n) ? `<rect x="${px - 1.1}" y="${py - 1.1}" width="2.2" height="2.2" fill="${c}" fill-opacity=".35" stroke="${c}" stroke-width=".2"/>`
+                      : `<circle cx="${px}" cy="${py}" r="1.2" fill="${c}" fill-opacity=".35" stroke="${c}" stroke-width=".2"/>`;
+    s += `<text x="${px}" y="${py + .55}" font-size="1.5" font-weight="800" text-anchor="middle" fill="#fff">${n}</text>`;
+  }
+  s += `<text x="0" y="${-R - 1}" font-size="1.6" text-anchor="middle" fill="var(--mute)">北</text>`;
+  // ボス（中央）
+  s += `<circle r="1.6" fill="#c9d4ff" fill-opacity=".25" stroke="#c9d4ff" stroke-width=".2"/><text y=".55" font-size="1.3" text-anchor="middle" fill="#fff">ボス</text>`;
+  if (answer) {
+    const sp = spotsFor(deal);
+    // 正解の担当位置（同じ場所の人はまとめる）
+    const groups = {};
+    for (const r of ROLES) { const p = sp[r].pos; const key = p[0] + ',' + p[1]; (groups[key] ||= { p, rs: [] }).rs.push(r); }
+    for (const g of Object.values(groups)) {
+      const [x, y] = g.p, mine = g.rs.includes(me);
+      s += `<circle class="pop" cx="${x}" cy="${y}" r="${TOL}" fill="${mine ? 'rgba(61,220,132,.3)' : 'rgba(255,255,255,.1)'}" stroke="${mine ? '#3ddc84' : '#ffffffaa'}" stroke-width="${mine ? .35 : .22}" stroke-dasharray="${mine ? '' : '.6 .4'}"/>`;
+      g.rs.forEach((r, i) => {
+        const d = deal[r], ox = x + (i - (g.rs.length - 1) / 2) * 2.3, oy = y + (y > 10 ? -3.6 : 3.6);
+        s += `<circle cx="${ox}" cy="${oy}" r="1.05" fill="${d.col === 'r' ? '#ff5a5a' : '#4fa3ff'}" stroke="${r === me ? '#f2c94c' : '#000'}" stroke-width="${r === me ? .35 : .12}"/>
+              <text x="${ox}" y="${oy + .42}" font-size="1.05" font-weight="800" text-anchor="middle" fill="#fff">${r}</text>`;
+      });
+    }
+    const [ax, ay] = answer.p;
+    s += `<g class="pop"><path d="M${ax - 1} ${ay - 1}L${ax + 1} ${ay + 1}M${ax + 1} ${ay - 1}L${ax - 1} ${ay + 1}" stroke="${answer.ok ? '#3ddc84' : '#ff9a3c'}" stroke-width=".55" stroke-linecap="round"/></g>`;
+  }
+  svg.innerHTML = s;
+}
+
+function judge(p) {
+  const sp = spotsFor(deal)[me], strict = $('strict').checked;
+  const d = q => Math.hypot(p[0] - q[0], p[1] - q[1]);
+  const dMain = d(sp.pos), dAlt = sp.alt ? d(sp.alt) : Infinity;
+  const good = dMain <= TOL || (!strict && dAlt <= TOL);
+  const k = deal[me];
+  answer = { p, ok: good };
+  total++; if (good) ok++;
+  try { localStorage.setItem('ct-score', JSON.stringify([ok, total])); } catch (e) {}
+  $('verdict').textContent = good ? '正解' : 'ミス';
+  $('verdict').className = 'verdict ' + (good ? 'ok' : 'ng');
+  const target = sp.alt && !strict ? `${sp.pos[2].replace('（頭割りに合流）', '')} か ${sp.alt[2].replace('（頭割りに合流）', '')}（ペアと左右で分ける）` : sp.pos[2];
+  const used = dMain <= dAlt || strict ? sp.pos : sp.alt;
+  let why = `${k.col === 'r' ? '赤' : '青'}（聖竜の${k.dragon}${k.sec}秒）＋${k.spell} → ${target}。`;
+  if (!good) why += ` 担当位置から ${Math.min(dMain, dAlt).toFixed(1)} ヤルム離れていました。`;
+  else why += ` 担当位置からのずれ ${(dMain <= dAlt || strict ? dMain : dAlt).toFixed(1)} ヤルム。`;
+  if (k.id === 'rl' && used[0] < 0) why += ' 南西の赤エアロは青3人の頭割りに一緒に入ります（4人）。';
+  if (k.id === 'bw') why += ' あなたのウォタガに南西の4人が入ります。';
+  if (strict && sp.alt) why += ` ペアの相手より優先順位が${sp.pos[0] < 0 ? '上なので西側' : '下なので東側'}。`;
+  $('why').textContent = why;
+  $('resultCard').hidden = false;
+  $('prompt').hidden = true;
+  render();
+  $('next').focus({ preventScroll: true });
+}
+
+svg.addEventListener('click', e => {
+  if (answer) return;
+  const m = svg.getScreenCTM().inverse(), pt = new DOMPoint(e.clientX, e.clientY).matrixTransform(m);
+  if (Math.hypot(pt.x, pt.y) > R + .5) return;
+  judge([pt.x, pt.y]);
+});
+$('roles').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  me = b.dataset.r;
+  try { localStorage.setItem('ct-role', me); } catch (e2) {}
+  document.querySelectorAll('#roles button').forEach(x => x.setAttribute('aria-pressed', x.dataset.r === me));
+  newDeal();
+});
+$('next').addEventListener('click', newDeal);
+$('reset').addEventListener('click', () => { ok = 0; total = 0; try { localStorage.removeItem('ct-score'); } catch (e) {} render(); });
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && answer) { e.preventDefault(); newDeal(); } });
+newDeal();
+}
+</script>
+</body>
+</html>
