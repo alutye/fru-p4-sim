@@ -55,7 +55,7 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
 <body>
 <header>
   <h1>時間結晶 最初の散開テスト</h1>
-  <p class="sub">ロールを選び、配られたデバフを見て、①黄の砂時計の爆発を避ける位置、②頭割り（ダークウォタガ）・聖竜気の位置を床でクリック。</p>
+  <p class="sub">ロールを選び、配られたデバフを見て、最初に黄の砂時計が爆発するときに待つ位置を床でクリック。</p>
 </header>
 <div class="roles" id="roles" role="group" aria-label="ロール"></div>
 <main>
@@ -81,16 +81,16 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
       <div class="row"><span class="score" id="score">0 / 0</span><button class="btn" id="reset">成績リセット</button></div>
       <label class="opt"><input type="checkbox" id="guide" checked>行く場所の候補を〇で表示する</label>
       <label class="opt"><input type="checkbox" id="strict" checked>ペアの左右も判定する（優先 H1→MT→ST→D1→D2→D3→D4→H2、上の人が西側）</label>
-      <h2 style="margin-top:6px">担当位置（② 頭割り・聖竜気）</h2>
+      <h2 style="margin-top:6px">待機位置の決め方</h2>
       <ul class="rules">
-        <li>① 黄の砂時計（北と南）が最初に爆発。範囲は床に描かれた砂時計中心の円。範囲の外の、② の場所に一番近いところで待つ</li>
+        <li>黄の砂時計（北と南）が最初に爆発。範囲は床に描かれた砂時計中心の円。範囲の外の、このあと行く担当位置（下）に一番近いところで待つ</li>
         <li>砂時計は6個。<b style="color:#e0b400">黄（ヘイスト）</b>は北と南で固定、<b style="color:#b56bff">紫（スロウ）</b>は北東と南西か、北西と南東</li>
         <li><b style="color:var(--red)">赤短（爪17秒）＋ブリザガ</b>：東・西</li>
         <li><b style="color:var(--red)">赤長（爪40秒）＋エアロガ</b>：南東・南西（南の紫の砂時計側の人は頭割りに合流）</li>
         <li><b style="color:var(--blue)">青＋エラプション</b>：北の紫の砂時計側に1人</li>
         <li><b style="color:var(--blue)">青＋ホーリー・ブリザガ・ウォタガ</b>：南の紫の砂時計側で頭割り（4人）</li>
       </ul>
-      <p class="hint">位置は野良クリアログ25件（miss-analyzer の学習データ、紫が北東・南西の回）の中央値で、紫が北西・南東なら東西を反転。床とマーカーは竜詩シミュレーター（arena.js）と同じ配置（マーカーは中心から10ヤルム）。砂時計は床の円の中心（中心から12.3ヤルム）、黄の爆発の範囲は床の円（半径13.4ヤルム）とみなしています。判定は〇（半径2.5ヤルム）の中。①と②の両方が正解で1問正解。同じデバフの2人は、優先順位が上の人が西側（チェックを外すとどちらでも正解）。</p>
+      <p class="hint">位置は野良クリアログ25件（miss-analyzer の学習データ、紫が北東・南西の回）の中央値で、紫が北西・南東なら東西を反転。床とマーカーは竜詩シミュレーター（arena.js）と同じ配置（マーカーは中心から10ヤルム）。砂時計は床の円の中心（中心から12.3ヤルム）、黄の爆発の範囲は床の円（半径13.4ヤルム）とみなしています。判定は〇（半径2.5ヤルム）の中。同じデバフの2人は、優先順位が上の人が西側（チェックを外すとどちらでも正解）。</p>
     </div>
   </section>
 </main>
@@ -195,7 +195,7 @@ function newDeal() {
 }
 
 const PROMPTS = {
-  1: '① 黄（ヘイスト）の砂時計が北と南で最初に爆発します（オレンジの範囲）。範囲の外で待つ位置をクリックしてください。',
+  1: '黄（ヘイスト）の砂時計が北と南で最初に爆発します（オレンジの範囲）。範囲の外で待つ位置をクリックしてください。',
   2: '② 黄の爆発のあと、頭割り（ダークウォタガ）と聖竜気のときに立つ位置をクリックしてください。',
 };
 function showStage() {
@@ -284,9 +284,9 @@ function judge(p) {
   const good = inOwn;
   const burned = !good && stage === 1 && inYellow(p);
   answers[stage] = { p, ok: good };
-  const last = stage === 2;
-  if (last) { total++; if (answers[1].ok && good) ok++; try { localStorage.setItem('ct-score', JSON.stringify([ok, total])); } catch (e) {} }
-  $('verdict').textContent = (stage === 1 ? '① ' : '② ') + (good ? '正解' : 'ミス');
+  const last = true;   // ②（頭割り・聖竜気）は出題しない
+  if (last) { total++; if (good) ok++; try { localStorage.setItem('ct-score', JSON.stringify([ok, total])); } catch (e) {} }
+  $('verdict').textContent = good ? '正解' : 'ミス';
   $('verdict').className = 'verdict ' + (good ? 'ok' : 'ng');
   const target = alt && !strict && alt !== own ? `${own.name} か ${alt.name}（ペアと左右で分ける）` : own.name;
   const used = good && alt && strict === false && dist(alt) < dist(own) ? alt : own;
@@ -307,7 +307,7 @@ function judge(p) {
   render();
   $('next').focus({ preventScroll: true });
 }
-function advance() { if (stage === 1) { stage = 2; showStage(); } else newDeal(); }
+function advance() { newDeal(); }
 
 svg.addEventListener('click', e => {
   if (answers[stage]) return;
