@@ -60,7 +60,7 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
     <div class="card">
       <h2 id="meTitle">あなたのデバフ</h2>
       <div class="chips" id="myDebuffs"></div>
-      <p class="hint" id="prompt">床をクリック（タップ）して立ち位置を決めてください。</p>
+      <p class="hint" id="prompt">砂時計の線（黄＝ヘイスト、紫＝スロウ）を見て、床をクリック（タップ）して立ち位置を決めてください。</p>
     </div>
     <div class="card" id="resultCard" hidden>
       <p class="verdict" id="verdict"></p>
@@ -76,12 +76,13 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
       <label class="opt"><input type="checkbox" id="strict">ペアの左右も判定する（優先 H1→H2→MT→ST→D1→D2→D3→D4、上の人が西側）</label>
       <h2 style="margin-top:6px">担当位置</h2>
       <ul class="rules">
+        <li>砂時計は6個。<b style="color:#e0b400">黄（ヘイスト）</b>は北と南で固定、<b style="color:#b56bff">紫（スロウ）</b>は北東と南西か、北西と南東</li>
         <li><b style="color:var(--red)">赤短（爪17秒）＋ブリザガ</b>：東・西</li>
-        <li><b style="color:var(--red)">赤長（爪40秒）＋エアロガ</b>：南東・南西（南西は頭割りに合流）</li>
-        <li><b style="color:var(--blue)">青＋エラプション</b>：北東に1人</li>
-        <li><b style="color:var(--blue)">青＋ホーリー・ブリザガ・ウォタガ</b>：南西で頭割り（4人）</li>
+        <li><b style="color:var(--red)">赤長（爪40秒）＋エアロガ</b>：南東・南西（南の紫の砂時計側の人は頭割りに合流）</li>
+        <li><b style="color:var(--blue)">青＋エラプション</b>：北の紫の砂時計側に1人</li>
+        <li><b style="color:var(--blue)">青＋ホーリー・ブリザガ・ウォタガ</b>：南の紫の砂時計側で頭割り（4人）</li>
       </ul>
-      <p class="hint">位置は野良クリアログ25件（miss-analyzer の学習データ）の中央値。判定は担当位置から 2.5ヤルム以内。左右のペアの決め方はクリアログから読めないため、既定ではどちらでも正解にしています。</p>
+      <p class="hint">位置は野良クリアログ25件（miss-analyzer の学習データ、紫が北東・南西の回）の中央値で、紫が北西・南東なら東西を反転。床の砂時計の位置は目安です。判定は担当位置から 2.5ヤルム以内。左右のペアの決め方はクリアログから読めないため、既定ではどちらでも正解にしています。</p>
     </div>
   </section>
 </main>
@@ -93,14 +94,14 @@ const PRIO = ['H1','H2','MT','ST','D1','D2','D3','D4'];
 const R = 20, TOL = 2.5;
 // 種類：dragon（r17 / r40 / b）, spell, 担当位置の候補（[西側, 東側] の順。1つなら固定）
 const KINDS = [
-  { id:'rs', dragon:'爪', sec:17, col:'r', spell:'ダークブリザガ', ss:14, spots:[[-12,0,'西'],[12,0,'東']] },
-  { id:'rs', dragon:'爪', sec:17, col:'r', spell:'ダークブリザガ', ss:14, spots:[[-12,0,'西'],[12,0,'東']] },
-  { id:'rl', dragon:'爪', sec:40, col:'r', spell:'ダークエアロガ', ss:14, spots:[[-9.7,16.9,'南西（頭割りに合流）'],[9.5,16.8,'南東']] },
-  { id:'rl', dragon:'爪', sec:40, col:'r', spell:'ダークエアロガ', ss:14, spots:[[-9.7,16.9,'南西（頭割りに合流）'],[9.5,16.8,'南東']] },
-  { id:'be', dragon:'牙', sec:40, col:'b', spell:'ダークエラプション', ss:14, spots:[[11.6,-15.5,'北東']] },
-  { id:'bh', dragon:'牙', sec:40, col:'b', spell:'ダークホーリー', ss:17, spots:[[-8.7,15.4,'南西（頭割り）']] },
-  { id:'bb', dragon:'牙', sec:40, col:'b', spell:'ダークブリザガ', ss:14, spots:[[-8.7,15.4,'南西（頭割り）']] },
-  { id:'bw', dragon:'牙', sec:40, col:'b', spell:'ダークウォタガ', ss:14, spots:[[-8.7,15.4,'南西（頭割り）']] },
+  { id:'rs', dragon:'爪', sec:17, col:'r', spell:'ダークブリザガ', ss:14, spots:[[-12,0],[12,0]] },
+  { id:'rs', dragon:'爪', sec:17, col:'r', spell:'ダークブリザガ', ss:14, spots:[[-12,0],[12,0]] },
+  { id:'rl', dragon:'爪', sec:40, col:'r', spell:'ダークエアロガ', ss:14, spots:[[-9.7,16.9],[9.5,16.8]] },
+  { id:'rl', dragon:'爪', sec:40, col:'r', spell:'ダークエアロガ', ss:14, spots:[[-9.7,16.9],[9.5,16.8]] },
+  { id:'be', dragon:'牙', sec:40, col:'b', spell:'ダークエラプション', ss:14, spots:[[11.6,-15.5]] },
+  { id:'bh', dragon:'牙', sec:40, col:'b', spell:'ダークホーリー', ss:17, spots:[[-8.7,15.4]] },
+  { id:'bb', dragon:'牙', sec:40, col:'b', spell:'ダークブリザガ', ss:14, spots:[[-8.7,15.4]] },
+  { id:'bw', dragon:'牙', sec:40, col:'b', spell:'ダークウォタガ', ss:14, spots:[[-8.7,15.4]] },
 ];
 const $ = id => document.getElementById(id);
 const svg = $('arena');
@@ -111,22 +112,31 @@ $('roles').innerHTML = ROLES.map(r => `<button class="${RTYPE(r)}" data-r="${r}"
 
 function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
 
+// 方角の名前
+const DIRS = ['北','北東','東','南東','南','南西','西','北西'];
+const dirName = (x, y) => DIRS[Math.round(((Math.atan2(x, -y) * 180 / Math.PI) + 360) % 360 / 45) % 8];
+// 担当位置は「紫が北東・南西」の向きで持ち、紫が北西・南東なら東西を反転する。
+// 南の紫の砂時計側（基準の向きで x<0, y>10）が頭割りの場所
+function place(base, m) {
+  const x = base[0] * m, y = base[1], stack = base[0] < 0 && base[1] > 10;
+  return [x, y, dirName(x, y) + (stack ? '（紫の砂時計・頭割り）' : base[1] < -10 ? '（紫の砂時計）' : '')];
+}
 // 各人の担当位置。ペア（同じ id）は優先順位が上の人を西側に
 function spotsFor(d) {
-  const out = {};
+  const out = {}, m = d.purple === 'NE' ? 1 : -1;
   for (const r of ROLES) {
-    const k = d[r];
-    if (k.spots.length === 1) { out[r] = { pos: k.spots[0], alt: null }; continue; }
+    const k = d[r], ps = k.spots.map(b => place(b, m)).sort((a, b) => a[0] - b[0]);
+    if (ps.length === 1) { out[r] = { pos: ps[0], alt: null }; continue; }
     const mate = ROLES.find(o => o !== r && d[o].id === k.id);
     const west = PRIO.indexOf(r) < PRIO.indexOf(mate);
-    out[r] = { pos: k.spots[west ? 0 : 1], alt: k.spots[west ? 1 : 0] };
+    out[r] = { pos: ps[west ? 0 : 1], alt: ps[west ? 1 : 0] };
   }
   return out;
 }
 
 function newDeal() {
   const ks = shuffle(KINDS.slice());
-  deal = {}; ROLES.forEach((r, i) => deal[r] = ks[i]);
+  deal = { purple: Math.random() < .5 ? 'NE' : 'NW' }; ROLES.forEach((r, i) => deal[r] = ks[i]);
   answer = null;
   $('resultCard').hidden = true;
   $('prompt').hidden = false;
@@ -159,6 +169,14 @@ function drawArena() {
     s += `<text x="${px}" y="${py + .55}" font-size="1.5" font-weight="800" text-anchor="middle" fill="#fff">${n}</text>`;
   }
   s += `<text x="0" y="${-R - 1}" font-size="1.6" text-anchor="middle" fill="var(--mute)">北</text>`;
+  // 砂時計（6個・時計の12/2/4/6/8/10時）。黄＝ヘイスト（12時と6時で固定）、紫＝スロウ（2時と8時か、4時と10時）
+  const purpleAt = deal.purple === 'NE' ? [60, 240] : [120, 300];
+  for (const a of [0, 60, 120, 180, 240, 300]) {
+    const t = a * Math.PI / 180, hx = Math.sin(t) * 11, hy = -Math.cos(t) * 11;
+    const c = a % 180 === 0 ? '#ffd84a' : purpleAt.includes(a) ? '#b56bff' : null;
+    if (c) s += `<line x1="0" y1="0" x2="${hx}" y2="${hy}" stroke="${c}" stroke-width=".35" stroke-opacity=".85"/>`;
+    s += `<g transform="translate(${hx} ${hy})"><path d="M-1 -1.4H1L0 0L1 1.4H-1L0 0Z" fill="${c || '#9aa6c0'}" fill-opacity="${c ? .9 : .5}" stroke="#000" stroke-width=".12"/></g>`;
+  }
   // ボス（中央）
   s += `<circle r="1.6" fill="#c9d4ff" fill-opacity=".25" stroke="#c9d4ff" stroke-width=".2"/><text y=".55" font-size="1.3" text-anchor="middle" fill="#fff">ボス</text>`;
   if (answer) {
@@ -192,13 +210,14 @@ function judge(p) {
   try { localStorage.setItem('ct-score', JSON.stringify([ok, total])); } catch (e) {}
   $('verdict').textContent = good ? '正解' : 'ミス';
   $('verdict').className = 'verdict ' + (good ? 'ok' : 'ng');
-  const target = sp.alt && !strict ? `${sp.pos[2].replace('（頭割りに合流）', '')} か ${sp.alt[2].replace('（頭割りに合流）', '')}（ペアと左右で分ける）` : sp.pos[2];
+  const target = sp.alt && !strict ? `${sp.pos[2]} か ${sp.alt[2]}（ペアと左右で分ける）` : sp.pos[2];
   const used = dMain <= dAlt || strict ? sp.pos : sp.alt;
   let why = `${k.col === 'r' ? '赤' : '青'}（聖竜の${k.dragon}${k.sec}秒）＋${k.spell} → ${target}。`;
   if (!good) why += ` 担当位置から ${Math.min(dMain, dAlt).toFixed(1)} ヤルム離れていました。`;
   else why += ` 担当位置からのずれ ${(dMain <= dAlt || strict ? dMain : dAlt).toFixed(1)} ヤルム。`;
-  if (k.id === 'rl' && used[0] < 0) why += ' 南西の赤エアロは青3人の頭割りに一緒に入ります（4人）。';
-  if (k.id === 'bw') why += ' あなたのウォタガに南西の4人が入ります。';
+  why += ` 紫（スロウ）の砂時計は${deal.purple === 'NE' ? '北東と南西' : '北西と南東'}。`;
+  if (k.id === 'rl' && used[2].includes('頭割り')) why += ' 紫の砂時計側の赤エアロは、青3人の頭割りに一緒に入ります（4人）。';
+  if (k.id === 'bw') why += ' あなたのウォタガに、南の紫の砂時計側の4人が入ります。';
   if (strict && sp.alt) why += ` ペアの相手より優先順位が${sp.pos[0] < 0 ? '上なので西側' : '下なので東側'}。`;
   $('why').textContent = why;
   $('resultCard').hidden = false;
