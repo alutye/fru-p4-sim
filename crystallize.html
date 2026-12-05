@@ -101,7 +101,7 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
         <li>砂時計は6個。<b style="color:#e0b400">黄（ヘイスト）</b>は北と南で固定、<b style="color:#b56bff">紫（スロウ）</b>は北東と南西か、北西と南東</li>
         <li><b style="color:var(--red)">赤短（爪17秒）＋ブリザガ</b>：東・西。紫が北東・南西なら西、北西・南東なら東の人が爆走する</li>
         <li><b style="color:var(--red)">赤長（爪40秒）＋エアロガ</b>：南の砂時計の範囲の外（南東側・南西側に1人ずつ）</li>
-        <li><b style="color:var(--blue)">青の4人（エラプション・ホーリー・ブリザガ・ウォタガ）</b>：黄の爆発のときは、北の紫の砂時計の側（紫が北東・南西なら北東、北西・南東なら北西）で一緒に待つ。エラプションのあと、この4人で頭割り（ウォタガ）</li>
+        <li><b style="color:var(--blue)">青の4人（エラプション・ホーリー・ブリザガ・ウォタガ）</b>：黄の爆発のときは、南の紫の砂時計の側（紫が北東・南西なら南西、北西・南東なら南東）で一緒に待つ。エラプションのあと、この4人で頭割り（ウォタガ）</li>
       </ul>
       <p class="hint">位置は野良クリアログ25件（miss-analyzer の学習データ、紫が北東・南西の回）の中央値で、紫が北西・南東なら東西を反転。床とマーカーは竜詩シミュレーター（arena.js）と同じ配置（マーカーは中心から10ヤルム）。砂時計は床の円の中心（中心から12.3ヤルム）、黄の爆発の範囲は床の円（半径13.4ヤルム）とみなしています。判定は〇（半径2.5ヤルム）の中。同じデバフの2人は、優先順位が上の人が西側（チェックを外すとどちらでも正解）。</p>
     </div>
@@ -189,15 +189,15 @@ function circles(d) {
 function circlesAt(d, stage) {
   const cs = circles(d);
   if (stage === 2) return cs;
-  // 青（牙）の4人（エラプションと頭割りの組）は、黄の爆発のときは北の紫の砂時計の側（エラプションの場所）で一緒に待つ
+  // 青（牙）の4人（エラプション・ホーリー・ブリザガ・ウォタガ）は、黄の爆発のときは南の紫の砂時計の側（頭割りの場所）で一緒に待つ
   const sp = spotsFor(d), out = [];
-  const eru = ROLES.find(r => d[r].id === 'be');
-  const north = d.purple === 'NE' ? '北東' : '北西';
+  const stk = ROLES.find(r => d[r].id === 'bw');
+  const south = d.purple === 'NE' ? '南西' : '南東';
   for (const r of ROLES) {
     const blue = d[r].col === 'b';
-    const t = blue ? sp[eru].pos : sp[r].pos;
+    const t = blue ? sp[stk].pos : sp[r].pos;
     const w = waitPoint(t);
-    const name = blue ? `${north}（北の紫の砂時計・青の4人で待機）`
+    const name = blue ? `${south}（南の紫の砂時計・青の4人で待機）`
       : inYellow(t) ? '黄の範囲の外で待機（' + t[2] + 'の手前）' : t[2] + '（そのまま）';
     const near = out.find(o => Math.hypot(o.x - w[0], o.y - w[1]) < TOL);
     if (near) { near.rs.push(r); continue; }
