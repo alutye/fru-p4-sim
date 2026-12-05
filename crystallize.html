@@ -226,7 +226,8 @@ try {
   if (v) { spellFirst = v.spellFirst !== false; if (Array.isArray(v.rows) && v.rows.length === 8 && ROLES.every(r => v.rows.includes(r))) rowOrder = v.rows; }
 } catch (e) {}
 const saveView = () => { try { localStorage.setItem('ct-view', JSON.stringify({ spellFirst, rows: rowOrder })); } catch (e) {} };
-const chip = k => `<div class="icons">${spellFirst ? spellIcon(k) + dragonIcon(k) : dragonIcon(k) + spellIcon(k)}</div>`;
+// あなたのデバフ欄は、表の列の入れ替えに関係なく常にディレイスペルが先
+const chip = k => `<div class="icons">${spellIcon(k)}${dragonIcon(k)}</div>`;
 
 
 function render() {
