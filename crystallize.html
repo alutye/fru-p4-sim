@@ -265,18 +265,21 @@ function judge(p) {
   const mate = ROLES.find(o => o !== me && deal[o].id === k.id);
   const own = cs.find(c => c.rs.includes(me)), alt = sp.alt ? cs.find(c => c.rs.includes(mate)) : null;
   const hit = cs.filter(c => dist(c) <= TOL).sort((a, b) => dist(a) - dist(b))[0] || null;
-  const burned = stage === 1 && inYellow(p);
-  const good = !burned && !!hit && (hit === own || (!strict && hit === alt));
+  // 自分の〇（ペアの左右を問わないときは相手の〇も）の中なら必ず正解。〇が重なっていても、範囲の縁にかかっていても×にしない
+  const inOwn = dist(own) <= TOL || (!strict && !!alt && dist(alt) <= TOL);
+  const good = inOwn;
+  const burned = !good && stage === 1 && inYellow(p);
   answers[stage] = { p, ok: good };
   const last = stage === 2;
   if (last) { total++; if (answers[1].ok && good) ok++; try { localStorage.setItem('ct-score', JSON.stringify([ok, total])); } catch (e) {} }
   $('verdict').textContent = (stage === 1 ? '① ' : '② ') + (good ? '正解' : 'ミス');
   $('verdict').className = 'verdict ' + (good ? 'ok' : 'ng');
   const target = alt && !strict && alt !== own ? `${own.name} か ${alt.name}（ペアと左右で分ける）` : own.name;
-  const used = good ? hit : own;
+  const used = good && alt && strict === false && dist(alt) < dist(own) ? alt : own;
   let why = `${k.col === 'r' ? '赤' : '青'}（聖竜の${k.dragon}${k.sec}秒）＋${k.spell} → ${target}。`;
   if (burned) why += ' 黄の砂時計の爆発の範囲に入っていました。';
-  else if (good) why += ` 〇の中心からのずれ ${dist(hit).toFixed(1)} ヤルム。`;
+  else if (good) why += ` 〇の中心からのずれ ${Math.min(dist(own), alt ? dist(alt) : Infinity).toFixed(1)} ヤルム。`;
+  else if (hit && strict && hit === alt) why += ` 入ったのはペアの相手（${mate}）の〇でした。`;
   else if (hit) why += ` 入ったのは ${hit.name} の〇（${hit.rs.join('・')} の場所）でした。`;
   else why += ` どの〇にも入っていませんでした（自分の〇の中心から ${dist(own).toFixed(1)} ヤルム）。`;
   why += ` 紫（スロウ）の砂時計は${deal.purple === 'NE' ? '北東と南西' : '北西と南東'}。`;
