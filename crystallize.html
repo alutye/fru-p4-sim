@@ -99,7 +99,7 @@ ul.rules{margin:0;padding-left:1.2em;font-size:14px}
       <ul class="rules">
         <li>黄の砂時計（北と南）が最初に爆発。範囲は床に描かれた砂時計中心の円。範囲の外の、このあと行く担当位置（下）に一番近いところで待つ</li>
         <li>砂時計は6個。<b style="color:#e0b400">黄（ヘイスト）</b>は北と南で固定、<b style="color:#b56bff">紫（スロウ）</b>は北東と南西か、北西と南東</li>
-        <li><b style="color:var(--red)">赤短（爪17秒）＋ブリザガ</b>：東・西。頭割り（南の紫の砂時計）と反対側の人が爆走する</li>
+        <li><b style="color:var(--red)">赤短（爪17秒）＋ブリザガ</b>：東・西。紫が北東・南西なら西、北西・南東なら東の人が爆走する</li>
         <li><b style="color:var(--red)">赤長（爪40秒）＋エアロガ</b>：南東・南西（南の紫の砂時計側の人は頭割りに合流）</li>
         <li><b style="color:var(--blue)">青＋エラプション</b>：北の紫の砂時計側に1人</li>
         <li><b style="color:var(--blue)">青＋ホーリー・ブリザガ・ウォタガ</b>：南の紫の砂時計側で頭割り（4人）</li>
@@ -314,10 +314,9 @@ function judge(p) {
   // 赤ブリザガは、続けて「爆走する／しない」を答える（両方正解で1問正解）
   const askRun = k.id === 'rs';
   if (askRun) {
-    // 自分の東西（正解なら押した側、ミスなら担当の側）。頭割り（南の紫の砂時計）と反対側なら爆走する
+    // 自分の東西（正解なら押した側、ミスなら担当の側）。紫が北東・南西なら西、北西・南東なら東の赤ブリが爆走する
     const side = good && alt && !strict && dist(alt) < dist(own) ? alt : own;
-    const stackWest = deal.purple === 'NE';
-    run = { posOk: good, west: side.x < 0, should: (side.x < 0) !== stackWest, answered: false };
+    run = { posOk: good, west: side.x < 0, should: (side.x < 0) === (deal.purple === 'NE'), answered: false };
   } else run = null;
   if (last && !askRun) { total++; if (good) ok++; saveScore(); }
   $('verdict').textContent = good ? '正解' : 'ミス';
@@ -353,8 +352,8 @@ function answerRun(yes) {
   total++; if (good && run.posOk) ok++; saveScore();
   $('runVerdict').textContent = (good ? '正解' : 'ミス') + '：' + (run.should ? '爆走する' : '爆走しない');
   $('runVerdict').className = 'verdict ' + (good ? 'ok' : 'ng');
-  const stack = deal.purple === 'NE' ? '南西' : '南東';
-  $('runWhy').textContent = `紫（スロウ）が${deal.purple === 'NE' ? '北東・南西' : '北西・南東'}なので、頭割りは${stack}。${run.west ? '西' : '東'}の赤ブリは頭割りと${run.should ? '反対側（遠い）なので爆走する' : '同じ側（近い）なので爆走しない'}。`;
+  const runner = deal.purple === 'NE' ? '西' : '東';
+  $('runWhy').textContent = `紫（スロウ）が${deal.purple === 'NE' ? '北東・南西' : '北西・南東'}なので、爆走するのは${runner}の赤ブリ。あなたは${run.west ? '西' : '東'}なので${run.should ? '爆走する' : '爆走しない'}。`;
   $('runVerdict').hidden = $('runWhy').hidden = false;
   $('runYes').disabled = $('runNo').disabled = true;
   $('next').hidden = false;
